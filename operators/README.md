@@ -184,48 +184,6 @@ helm upgrade crownlabs-instance-operator deploy/instance-operator \
   --set image.tag=${VERSION}
 ```
 
-### Instance Automation Operator
-
-The **Instance Automation Controller** (`instautoctrl` package) is responsible for all the automation tasks with regard to Instances, focusing on four main actions:
-
-- instance inactivity
-- instance expiration
-- instance termination
-- instance submission
-
-The first two actions ensure that unused or expired resources are efficiently managed, improving resource utilization and reducing unnecessary costs, while still providing tenants with proper notifications as well as flexibility to the administrator through configuration options and annotations.
-
-The last two actions are instead related to exam automation, allowing to automatically terminate Instances and submit exam files.
-
-You can find the full documentation [here](/operators/pkg/instautoctrl/README.md).
-
-#### Instance Inactive Termination controller
-
-This controller periodically checks running Instances to determine if they are still in use or can be terminated because of inactivity.
-Each **Template** resource associated with an Instance defines inactivity policy fields under the `cleanup` block; in particular `cleanup.stopAfterInactivity` represents the period of inactivity after which the Instance is considered unused.
-If omitted, `cleanup.stopAfterInactivity` defaults to `never`, meaning that Instances created from that template will be ignored by this controller.
-
-For running Instances, this controller refreshes the `crownlabs.polito.it/last-activity` annotation by querying **Prometheus** for Nginx/front-end (HTTPRoute or Ingress), WebSSH, and SSH/Bastion activity. It performs this refresh before applying inactivity policies and schedules randomized requeues using the configured minimum and maximum intervals. If Prometheus is unavailable or a query fails, the error is logged and returned so reconciliation can retry; the failure is not silently ignored. See the [Instance Automation Operator documentation](pkg/instautoctrl/README.md#instance-inactive-termination-controller) for implementation details.
-If activity is detected, the controller postpones the check.
-If no activity is recorded for a time longer than `cleanup.stopAfterInactivity`, the process of inactivity handling begins:
-- **If email notifications are enabled** (`enableInactivityNotifications` is set to `true`), the controller sends warning email notifications to tenants, warning them that the Instance will be paused (if persistent) or deleted (if not persistent) if they do not access it. The number of notifications sent is defined by the `inactiveTerminationMaxNumberOfAlerts` parameter in the Helm chart. Once this limit is reached, the controller takes action: **persistent Instances are paused**, while **non-persistent Instances are deleted**, followed by a final notification email.
-- **If email notifications are disabled** (`enableInactivityNotifications` is set to `false`), the controller immediately takes action (i.e., **pauses persistent Instances** or **deletes non-persistent Instances**) when the inactivity threshold is exceeded, without sending any warning or confirmation emails.
-
-Additionally, for persistent Instances that are already paused/powered off, a destruction process is handled based on `cleanup.deleteAfterInactivity` (if it is set and different from `never`):
-- **If email notifications are enabled**, warning notifications are sent to the tenant before the Instance is permanently **destroyed** (deleted) to free up resources.
-- **If email notifications are disabled**, the Instance is immediately **destroyed** once the powered-off duration exceeds the `cleanup.deleteAfterInactivity` threshold, without sending warning emails.
-
-Both the controller and the email notifications can be enabled or disabled through the Helm chart using the `enableInstanceInactiveTermination` and `enableInactivityNotifications` parameters.
-In addition, the behavior can be customized using annotations. For example, the `crownlabs.polito.it/custom-number-alerts` annotation on a Template allows overriding the default number of notifications for a specific Instance type, while the `crownlabs.polito.it/instance-inactivity-ignore` annotation, set to `True` on a Namespace completely excludes its Instances from the inactivity termination logic.
-
-#### Instance Expiration controller
-While the Instance Inactive Termination Controller deletes Instances when these are not used for an extended period of time, this controller (_Instance Expiration Controller_) introduces an orthogonal feature, i.e., the capability to delete an Instance when its maximum lifespan has expired, no matter if the instance has been used or not.
-Each Template defines `cleanup.deleteAfterCreation` which specifies how long an Instance can exist before it must be removed. When an Instance reaches this limit, the controller automatically deletes it.
-Analogously to the Instance Inactive Termination Controller, omitting `cleanup.deleteAfterCreation` means it defaults to `never`, meaning that Instances created from that template will be ignored by this controller.
-As with inactivity termination, this feature can be managed through Helm chart parameters: `enableInstanceExpiration` controls whether the controller is active, while `enableExpirationNotifications` enables or disables email alerts to inform tenants before deletion.
-This feature can be used when we know already that an Instance will not be needed after a given period; a possible example is the instance used to carry out an exam, which can be safely deleted when the exam has finished.
-The `crownlabs.polito.it/expiration-ignore` annotation, when set to `True`, allows to ignore all Instances in a Namespace, preventing them from being deleted due to expiration.
-
 ### Instance services public exposure
 The "Instance services public exposure" feature allows services running inside an Instance (for example, a web server in a VM) to be reachable from outside the cluster. Public exposure is implemented by creating a Kubernetes Service of type LoadBalancer and mapping public ports on the LoadBalancer IP 1:1 to the target ports inside the VM. MetalLB (or another LoadBalancer controller) is responsible for advertising and assigning the LoadBalancer IP to the Service.
 

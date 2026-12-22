@@ -1,27 +1,20 @@
-- [Instance Automation Controller](#instance-automation-controller)
-  - [Instance Inactive Termination Controller](#instance-inactive-termination-controller)
-    - [Detailed Behavior](#detailed-behavior)
-    - [Inactivity detection](#inactivity-detection)
-    - [Watch and Predicates for the reconciler](#watch-and-predicates-for-the-reconciler)
-    - [Labels and Annotations](#labels-and-annotations)
-  - [Instance Expiration Controller](#instance-expiration-controller)
-    - [Detailed Behavior](#detailed-behavior-1)
-    - [Watch and Predicates for the reconciler](#watch-and-predicates-for-the-reconciler-1)
-    - [Labels and Annotations](#labels-and-annotations-1)
-  - [Instance Termination Controller](#instance-termination-controller)
-  - [Instance Submission Controller](#instance-submission-controller)
-  - [Helm Chart](#helm-chart)
-
 # Instance Automation Controller
 
-The **Instance Automation Controller** (`instautoctrl` package) handles all automation tasks related to Instances, covering four main areas: instance inactivity management, instance expiration handling, instance termination processes, and instance submission workflows.
+The **Instance Automation Controller** handles all automation tasks related to Instances, covering four main areas: 
 
-The package includes four different controllers:
+1. instance inactivity management;
+2. instance expiration handling;
+3. instance termination processes; 
+4. instance submission workflows.
+
+Each area is covered by a dedicated controller that focuses on a specific aspect of **instance lifecycle management**, ensuring efficient resource utilization and streamlined automation processes.
 
 - Instance Inactive Controller
 - Instance Expiration Controller
 - Instance Termination Controller
 - Instance Submission Controller
+
+The inactivity and expiration controllers help manage unused or expired resources, improving resource utilization while allowing administrators to configure policies, notifications, and annotations. The termination and submission controllers support exam automation by terminating Instances and collecting exam files.
 
 ## Instance Inactive Termination Controller
 
@@ -36,7 +29,9 @@ Similarly, for persistent instances that are already paused/powered off, a destr
 - **If email notifications are enabled**, warning notifications are sent to the tenant before the instance is permanently **destroyed** (deleted) to free up resources.
 - **If email notifications are disabled**, the instance is immediately **destroyed** once the powered-off duration exceeds the threshold, without any warning emails.
 
-The `cleanup.stopAfterInactivity` and `cleanup.deleteAfterInactivity` fields are set to `never` by default, meaning that instances will be ignored by the respective logic if omitted.
+The powered-off duration is measured from the recorded power-off timestamp, regardless of why the persistent instance was stopped.
+
+The `cleanup.stopAfterInactivity` and `cleanup.deleteAfterInactivity` fields are set to `never` by default, disabling the corresponding inactivity actions when omitted. Running instances can still have their last-activity timestamp refreshed when Prometheus is configured.
 
 However, if desired, default timeouts can be configured at the Helm chart level under the frontend-app configuration (`frontend-app.configuration.defaultTimeouts` parameter, as defined in the `values.yaml` files under `deploy/crownlabs/` and `frontend/deploy/frontend-app/`):
 
@@ -52,8 +47,7 @@ These values serve as the default settings for the cleanup options when instance
 
 ### Detailed Behavior
 
-The controller begins by retrieving all the active **Instances**.
-For each instance, it determines whether it should be monitored or not.
+Each reconciliation retrieves the **Instance** identified by its request and its associated **Template**, then determines whether inactivity actions apply to that instance.
 
 Once it realizes that the instance should be monitored, the controller adds several annotations to it.
 These include the `crownlabs.polito.it/number-alerts-sent`, which tracks the number of notifications sent to inform the tenant that the instance has been idle for some time and will soon be stopped or deleted.
@@ -66,7 +60,7 @@ If the interval has passed, a new email is sent; otherwise, the notification is 
 Next, the controller checks whether the instance is inactive by comparing its last activity timestamp with the `cleanup.stopAfterInactivity` value specified in the Template.
 If the instance is found to be inactive (meaning the remaining time is zero or less), the controller takes action based on whether email notifications are enabled:
 
-- **If email notifications are enabled** (`enableInactivityNotifications` is set to `true`), a series of notification emails are sent to the instance owner. Once the number of alerts reaches a configurable threshold (defined via `inactiveTerminationMaxNumberOfAlerts` in the Chart or via `crownlabs.polito.it/custom-number-alerts` annotation), CrownLabs takes action by pausing the instance if it is persistent, or deleting it if it is non-persistent.
+- **If email notifications are enabled** (`enableInactivityNotifications` is set to `true`), a series of notification emails are sent to the instance owner. Once the number of alerts reaches a configurable threshold (defined via `inactiveTerminationMaxNumberOfAlerts` in the Chart or via `crownlabs.polito.it/custom-number-alerts` annotation), CrownLabs takes action by pausing the instance if it is persistent, or deleting it if it is non-persistent, followed by a final notification email.
 - **If email notifications are disabled** (`enableInactivityNotifications` is set to `false`), CrownLabs immediately takes action (pausing the persistent instance or deleting the non-persistent instance) as soon as the inactivity threshold is exceeded, without sending warning or confirmation emails.
   On the other hand, if the instance is still active (the remaining time is greater than zero), the controller evaluates the remaining time and reschedules the inactivity check when it expires (a one-minute margin is added to the timer to be sure the timer is actually expired).
 
@@ -82,10 +76,15 @@ The controller uses **Prometheus** to do this check:
 
 - It uses a custom metric (called **bastion_ssh_connections**) to monitor the SSH accesses. Read [here](../../README.md#bastion-ssh-tracker) for more info on how SSH connections are monitored.
 - It uses a custom metric to monitor WebSSH accesses.
+- It queries Nginx Ingress Controller request metrics to detect frontend accesses.
 
 Note: a single query on Prometheus cannot return more than **11000 data points**. The `queryStep` Helm parameter controls the resolution of the Prometheus range query used to detect the latest access. Activity refreshes use `maxLastActivityRequeueTime` as their lookback window, so with the default `30s` step and a `6h` lookback the query returns about 720 points per series, well below the Prometheus limit.
 
 The last-activity refresh is performed at the beginning of the inactivity reconciliation, before any action is taken on the instance. Reconciliations are also periodically requeued with a randomized interval between `minLastActivityRequeueTime` and `maxLastActivityRequeueTime` to avoid querying Prometheus for all instances at the same time. If the same instance was checked less than `lastActivityCheckThreshold` ago, the Prometheus query is skipped and the instance is requeued after `lastActivityCheckThreshold`.
+
+If Prometheus is not configured, the controller relies on the activity annotations already present on the Instance. If Prometheus is configured but unavailable, or a health check or activity query fails, the error is logged and returned from reconciliation for retry rather than silently ignored.
+
+When Envoy ALS activity tracking is enabled (`operator.configurations.features.activityTracking: true`), HTTP access logs are also streamed to the unified operator on port `9000` using `als-grpc`. The Prometheus refresh preserves a newer `last-activity` timestamp recorded from ALS instead of moving it backwards. Envoy emits access logs when a stream completes, so long-lived WebSocket connections such as noVNC or WebSSH may not update activity until they close. See the [CrownLabs deployment README](../../../deploy/crownlabs/README.md#instance-activity-tracking-via-envoy-als) for the required `EnvoyProxy` configuration.
 
 After this check, the **crownlabs.polito.it/last-activity** is updated with the most recent timestamp.
 If the last access is above the max threshold (defined with the `cleanup.stopAfterInactivity` field in the **Template** resource), the Instance is declared as **inactive** and (if enabled) email notifications start to be sent at regular interval - `inactiveTerminationNotificationInterval` parameter in the Helm chart.
@@ -97,7 +96,7 @@ The **InstanceInactiveTerminationReconciler** is set to watch and react to event
 
 - **Instances**: if an Instance has been stopped and the user restart is, the reconciler on that Instance must be triggered again to restart the monitoring process. There is a predicate filter (**instanceTriggered**) to let the reconciler reschedule the Instance.
 - **Templates**: if the `cleanup.stopAfterInactivity` is set or modified in a template, the associated instances must be reconciled to recalculate the remaining time of the associated instances.
-- **Namespaces**: if a `Namespace` is set to be monitored (`annotation crownlabs.polito.it/instance-inactivity-ignore != true`), all the Instance of that `Namespace` must be reconciled to evaluate the remaining time of the instance. There is a predicate filter (called **inactivityIgnoreNamespace**) to let the reconciler reschedule the Instance if a new `Namespace` has to be checked.
+- **Namespaces**: if a `Namespace` is set to be monitored (`label crownlabs.polito.it/instance-inactivity-ignore != true`), all the Instances in that `Namespace` must be reconciled to evaluate their remaining inactivity time. There is a predicate filter (called **inactivityIgnoreNamespace**) to let the reconciler reschedule Instances when a Namespace has to be checked.
 
 ### Labels and Annotations
 
@@ -105,22 +104,24 @@ The **InstanceInactiveTerminationReconciler** is set to watch and react to event
 - **crownlabs.polito.it/number-alerts-sent**: Instance annotation that stores the number of email notifications sent to the `Tenant`.
 - **crownlabs.polito.it/last-notification-timestamp**: Instance annotation that stores the timestamp of the last email notification sent to the `Tenant`.
 - **crownlabs.polito.it/last-running**: Instance annotation that stores the previous value of the **Running** field of the Instance. It is used to check whether the `Instances` have been restarted after being paused.
+- **crownlabs.polito.it/last-powered-off-timestamp**: Instance annotation that records when the persistent instance was last powered off, as the starting point for `cleanup.deleteAfterInactivity`.
+- **crownlabs.polito.it/destruction-alerts-sent**: Instance annotation that stores the number of notifications sent before destroying a powered-off persistent instance.
+- **crownlabs.polito.it/last-destruction-notification-timestamp**: Instance annotation that stores when the last destruction warning was sent.
 - **crownlabs.polito.it/custom-number-alerts**: Template annotation that stores the override the default `InstanceMaxNumberOfAlerts` in the **InstanceInactiveTerminationReconciler** for a specific template.
 
 ## Instance Expiration Controller
 
-This controller verifies whether the instance has exceeded its maximum lifespan, as defined by `cleanup.deleteAfterCreation` in the associated **Template** resource.
+This controller verifies whether the instance has exceeded its maximum lifespan, as defined by `cleanup.deleteAfterCreation` in the associated **Template** resource, regardless of recent activity.
 If exceeded, the instance and its related resources are deleted.
+This provides an activity-independent lifetime limit, for example to remove an exam Instance after the exam has finished.
 
 ### Detailed Behavior
 
-The controller retrieves all the active Instances and fetches the related **Template** resource. Based on `cleanup.deleteAfterCreation` of the Template, the maximum lifespan of each Instance is determined.
+Each reconciliation retrieves the requested **Instance** and its associated **Template**. The Instance's maximum lifespan is determined by the Template's `cleanup.deleteAfterCreation` value.
 
 When omitted, this value (`cleanup.deleteAfterCreation`) is set to `never`, meaning the Instance is not scheduled for termination. However, it can be configured with a time interval representing durations in minutes, hours, or days.
 
-Once the instance lifespan expires, the controller sends a warning email to the tenant informing them that their Instance will be deleted soon.
-The controller adds a new `crownlabs.polito.it/expiring-warning-notification-timestamp` annotation to store the timestamp of the warning notification. This annotation is used to determine whether the required interval has elapsed since the warning notification, thereby allowing the deletion of the Instance if necessary.
-After the `notificationInterval` time has passed since the warning, the controller proceeds to delete the Instance and sends a second email to the tenant confirming that the Instance has been deleted.
+When expiration notifications are enabled, the controller sends a warning email after the instance lifespan expires and records the time in the `crownlabs.polito.it/expiring-warning-notification-timestamp` annotation. After the configured `expirationNotificationInterval`, it deletes the Instance and sends a final notification. When expiration notifications are disabled, it deletes the expired Instance immediately without sending emails.
 
 ### Watch and Predicates for the reconciler
 
@@ -137,9 +138,7 @@ The **InstanceExpirationReconciler** is set to watch and react to events related
 
 ## Instance Termination Controller
 
-This controller specifically focuses on instance termination in **exam scenarios**.
-It first verifies whether the instance’s public endpoint is still responding by performing an HTTP check.
-If the endpoint is found to be unreachable, the controller proceeds to initiate the termination process for that instance.
+This controller specifically focuses on instance termination in **exam scenarios**. It checks the Instance's `spec.statusCheckURL`: an HTTP `200` means termination is not required, while an HTTP `404` triggers termination. Other unexpected responses or request errors are reported as reconciliation errors.
 
 ## Instance Submission Controller
 
@@ -166,6 +165,7 @@ Main automation parameters:
 - **enableInactivityNotifications**: flag to enable the notification for the Instance Inactive Termination controller.
 - **enableExpirationNotifications**: flag to enable the notification for the Instance Expiration Termination controller.
 - **inactiveTerminationNotificationInterval**: time interval between two consecutive email notifications.
+- **inactiveDestructionNotificationInterval**: time interval between destruction warning notifications for powered-off persistent instances.
 - **expirationNotificationInterval**: time interval between the warning notification and the Instance deletion.
 - **marginTime**: margin time (in minutes) added when calculating the remaining time for inactivity and expiration checks.
 - **minLastActivityRequeueTime**: minimum randomized requeue interval for periodic last-activity refreshes.
@@ -175,6 +175,8 @@ Main automation parameters:
 Main monitoring parameters:
 
 - **prometheusURL**: URL of the Prometheus service in the cluster.
+- **queryNginxAvailable**: query to verify that Nginx Ingress Controller metrics are available in Prometheus.
+- **queryNginxData**: query to retrieve frontend access metrics for an Instance.
 - **queryBastionSSHAvailable**: query to verify if the custom SSH bastion tracker is available and is correctly collecting metrics.
 - **queryWebSSHAvailable**: query to verify if the WebSSH (SSH through a new browser terminal) metrics are available.
 - **queryBastionSSHData**: query to retrieve info about an Instance access through SSH.
