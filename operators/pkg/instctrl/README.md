@@ -1,12 +1,19 @@
 # Instance Operator
 
-The Instance Operator reconciles CrownLabs `Instance` resources and manages the Kubernetes resources required by their environments.
+The Instance Operator reconciles CrownLabs `Instance` resources and manages the Kubernetes resources required by their environments. The reconciliation loop is located in the `controller.go` file.
 
-## Environment Architectures
+## APIs and CRDs
+
+The Instance Operator implements the backend logic necessary to spawn new environments starting from a predefined template. The operator relies on two Kubernetes Custom Resource Definitions (CRDs) which implement the basic APIs:
+
+- **Template** defines the size of the execution environment (e.g.; Virtual Machine), its base image and a description. This object is created by managers and read by users, while creating new instances.
+- **Instance** defines an instance of a certain template. The manipulation of those objects triggers the reconciliation logic in the operator, which creates/destroy associated resources (e.g.; Virtual Machines).
+
+## Environment Architecture
 
 The following diagrams show the *container-based* and *VM-based* environment flows separately. In both, the Instance references a Template and the Instance Controller reconciles the Instance and its environment. 
 
-### Container-based environment
+### Container-based Environment
 
 For a container-based environment, the Instance Controller reconciles a `Deployment`, which manages the environment Pod. Persistent container environments additionally get a PVC mounted by the Deployment. 
 
@@ -52,7 +59,7 @@ class EnvContainer EnvironmentStyle
 class PersistentContainer PersistentStyle
 ```
 
-### VM-based environment
+### VM-based Environment
 
 VM environments use a cloud-init `Secret`. For a non-persistent VM, the Instance Controller creates the VMI directly; for a persistent VM, it creates a `VirtualMachine`, which creates and manages the VMI. Persistent VM storage is provided by a [DataVolume](https://github.com/kubevirt/containerized-data-importer/blob/main/doc/datavolumes.md) backed by a PVC. CDI (*Containerized Data Importer*) Controller watches the DataVolume and manages importing the selected VM image into that storage, using an importer Pod.
 
@@ -113,52 +120,47 @@ class PersistentVM PersistentStyle
 
 Managed resources are associated with the Instance using [owner references](https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/) where applicable.
 
-### Gateway API & Exposition Flags
+## Environment Exposure
 
 The Instance Operator exposes VM and container instances through Gateway API `HTTPRoute` resources:
 
-#### Runtime Configuration Flags
+### Runtime Configuration Flags
 The Instance Operator behavior is configured through the following runtime command-line flags:
-* `--gateway-api-refs-values`: Specifies the target Gateway reference in `<gateway-namespace>/<gateway-name>` format (e.g., `crownlabs-production/crownlabs-main`). The parser requires exactly one slash and non-empty namespace and name; it trims surrounding whitespace. It does not check whether the referenced namespace or Gateway exists in the cluster.
+* `--gateway-api-refs-values`: Specifies the target Gateway reference in `<gateway-namespace>/<gateway-name>` format (e.g., `crownlabs-production/crownlabs-main`). The parser requires exactly one slash and non-empty namespace and name; it trims surrounding whitespace. It does not check whether the referenced namespace or Gateway exists, it only validates the format.
 
-#### Exposition Enablement Mechanics
+### Exposition Enablement Mechanics
 To manage the exposure state of services dynamically without destroying or recreating the underlying workloads, CrownLabs uses toggle mechanisms:
 * **For WebSSH Bastion**: Controlled via the Helm chart parameter `webssh.expositionEnabled` (which acts as the `exposition enable` flag). Enabling or disabling it toggles the generation of the `HTTPRoute` resource, allowing or blocking external SSH access while the Bastion daemon pods remain running.
 * **For Instances (VMs/Containers)**: When `running` is `false`, the operator removes the environment's exposition objects (`HTTPRoute` and `Service`). The effect on the workload itself depends on the environment type and persistence setting; for example, a persistent VM is stopped, while a non-persistent VM is not deleted by this toggle.
 
-#### Modular Refactoring: GUI Exposition Functions
+### GUI Exposure Helpers
 To abstract the HTTP route management, all internal GUI exposure path helper functions use the `Exposition` naming:
 * `ExpositionGUIPath`: returns the path of the route targeting the environment GUI vnc or Standalone.
 * `ExpositionGUICleanPath`: returns the clean path without regex.
 * `ExpositionGuiStatusURL`: composes the instance GUI status URL.
 * `ExpositionGuiStatusInstanceURL`: composes the root instance URL.
 
-#### Controller & Reconciler Logic
-`HTTPRoute` resources are created and reconciled as part of Instance reconciliation, but the Instance controller does not watch them. Its builder watches `Instance`, owns `Deployment`, `VirtualMachine`, `PersistentVolumeClaim`, and `Service` resources, and explicitly watches `VirtualMachineInstance` resources.
+### Controller & Reconciler Logic
+`HTTPRoute` resources are created and reconciled as part of Instance reconciliation, but the Instance controller does not watch them due to the dynamic nature of Gateway API bindings. Nevertheless, its builder watches `Instance`, owns `Deployment`, `VirtualMachine`, `PersistentVolumeClaim`, and `Service` resources, and explicitly watches `VirtualMachineInstance` resources.
 
-#### Exposition Accepted Status (`expositionAccepted`)
-The Instance Custom Resource Definition (CRD) includes the boolean status field `expositionAccepted` under each environment in `.status.environments[].expositionAccepted`.
-* **Accepted**: For HTTPRoute, the operator dynamically reads the Gateway's parent binding status to check if it has been accepted by the Gateway controller (using the `RouteConditionAccepted` condition).
+### Route Acceptance Status (`expositionAccepted`)
+The Instance CRD includes the boolean status field `expositionAccepted` under each environment in `.status.environments[].expositionAccepted`.
+* **Accepted**: For HTTPRoute, the operator dynamically reads the Gateway's parent binding status to check if it has been accepted by the Gateway controller (using the `RouteConditionAccepted` native condition).
 * **Troubleshooting**: A status of `false` does not necessarily mean a platform failure. For example, in environments connecting via WebSSH Bastion where a public URL is absent, `false` is acceptable. However, if a public URL is present and `expositionAccepted` remains `false`, it indicates a listener mismatch, missing labels, or configuration issue that requires troubleshooting.
 
-#### Dynamic Environment IP Resolution
+### Environment IP Resolution
 To maintain an accurate internal state, the Instance Operator dynamically resolves the actual IP address of the underlying Pod or Virtual Machine Instance (VMI).
 This IP is stored in the `Instance` status (`status.environments[].ip`).
 During reconciliation, the operator filters out Pods that are terminating (`DeletionTimestamp != nil`) or in a terminal phase (`Failed`/`Succeeded`).
 This guarantees that the IP exposed in the status always points to the active workload, which is crucial for routing SSH connections through the Bastion and for reliable activity tracking via Prometheus.
 
 
-## APIs/CRDs
+## Persistent Environments
 
-The Instance Operator implements the backend logic necessary to spawn new environments starting from a predefined template. The operator relies on two Kubernetes Custom Resource Definitions (CRDs) which implement the basic APIs:
-
-- **Template** defines the size of the execution environment (e.g.; Virtual Machine), its base image and a description. This object is created by managers and read by users, while creating new instances.
-- **Instance** defines an instance of a certain template. The manipulation of those objects triggers the reconciliation logic in the operator, which creates/destroy associated resources (e.g.; Virtual Machines).
-
-## Persistent Feature
+### Persistent VMs
 
 The Instance Operator enables the creation of persistent Virtual Machines (VM), i.e., VMs that can be stopped and restarted, deleted and recreated while keeping all the modifications done on the VM image disk.
-In order to use this feature, [the CDI operator](../../../infrastructure/virtualization/README.md) has to be installed.
+In order to use this feature, the [CDI operator](https://github.com/kubevirt/containerized-data-importer) has to be installed.
 
 Provided that the CDI Operator has been deployed, the Instance Operator spawns a persistent VM similarly to a normal (i.e. non-persistent) one. To this end, the selection about which kind of VM is wanted, i.e. persistent or not, is performed looking at the corresponding field in the `template` spec. In the same way you can choose the size of the persistent disk that the VM will have.
 
@@ -171,7 +173,7 @@ The CDI import process loads the selected image into the PVC and can take severa
 
 N.B. The process of creating a persistent VirtualMachine can take, as said, a bit more time with the respect to a normal one (5-10 mins). However when you restart the VM you will not have to wait such time.
 
-## Attachable storage
+### Attachable Storage
 
 The Instance Operator can mount two types of AttachableVolumes to the running instance, that are the user's personal storage (aka `MyDrive`) and `SharedVolume`s. 
 
@@ -188,9 +190,9 @@ But more specifically:
 
 ## Instance Activity Tracking
 
-Last-activity tracking is handled by the separate Instance Automation Operator, not by `instctrl`. For running instances, that controller can query Prometheus for Nginx, WebSSH, and SSH activity and update the `crownlabs.polito.it/last-activity` annotation. It refreshes activity before applying inactivity policies and schedules randomized requeues using its configured minimum and maximum intervals. If Prometheus is unavailable or a query fails, the error is logged and returned for reconciliation retry; the failure is not silently ignored. See the [inactivity and expiration documentation](../../docs/inactivity-expiration-instance.md) for details.
+Last-activity tracking and inactivity policies are handled by the Instance Automation Operator, not by this Operator. See the [Instance Automation Operator documentation](../instautoctrl/README.md#instance-inactive-termination-controller).
 
-## Build from source
+## Build from Source
 
 Use the Go version declared in `go.mod` and build the operator with:
 
