@@ -2,16 +2,149 @@
 
 This folder contains the different components that constitute the server-side of the CrownLabs business logic. Specifically, they are either Kubernetes operators or stand-alone components which interact with Kubernetes resources.
 
+## The business components
+
+CrownLabs is composed of multiple business components that handle different aspects of the platform's functionality. These components include:
+
+### CrownLabs Operator
+
+The main operator manages tenant and workspace resources, shared volumes, and cross-namespace PVC provisioning. Its controllers are implemented in the `operator` process.
+
+- **Tenant Controller**: creates tenant namespaces, permissions, personal storage, and corresponding Keycloak users.
+- **Workspace Controller**: manages workspace namespaces and permissions, and creates the corresponding Keycloak roles.
+- **Shared Volume Controller**: reconciles `SharedVolume` resources and provisions their persistent storage.
+- **PMP Controller (PVC Mirror Provisioner)**: provisions PVCs that mirror storage from another namespace.
+- **Image List Updater**: synchronizes image catalogs from container registries and public snapshots. It runs within the main operator; see [its dedicated section](#crownlabs-image-list-updater).
+
+### Instance Operator
+
+The instance operator creates and manages VM and container instances and the Kubernetes resources needed to run and access them. Its responsibilities are covered in the [Instance Operator section](#instance-operator-1).
+
+- **Instance Controller**: creates and manages VM and container instances, including the resources needed to access them.
+- **Instance Snapshot Controller**: creates reusable disk snapshots by cloning instance volumes; see [InstanceSnapshot Controller](#crownlabs-instancesnapshot-controller).
+
+### Instance Automation Controller
+
+This controller automates instance lifecycle management and exam workflows. More detail is available in the [Instance Automation Operator documentation](pkg/instautoctrl/README.md).
+
+- **Expiration Controller**: deletes instances when their configured lifetime expires.
+- **Inactivity Controller**: pauses or deletes instances that have been unused for the configured period.
+- **Submission Controller**: automates the submission of exam files.
+- **Termination Controller**: automates instance termination for exams.
+
+### Bastion Operator and SSH access
+
+The Bastion chart bundles the SSH access components and their controller:
+
+- **SSH Bastion**: provides the SSH service used to connect to instances.
+- **Bastion Controller**: synchronizes tenant SSH keys and tracks forwarded SSH connections for monitoring; see [SSH bastion](#ssh-bastion).
+
+### WebSSH
+
+WebSSH is a standalone WebSocket bridge that lets users connect to instances over SSH from their browser. It is deployed alongside the bastion components.
+
+### Exam Agent
+
+The standalone Exam Agent exposes an API for exam workflows to interact with CrownLabs instances and templates. It is separate from the Instance Automation controllers that schedule exam submissions and terminations.
+
+### CrownMail
+
+CrownMail provides the email templates and SMTP configuration consumed by the CrownLabs Operator and Instance Automation Controller; it is not a standalone executable. Its Helm chart packages these resources as a ConfigMap and Secret for the consuming components.
+
+## Folder structure
+
+The main directories and files are organized as follows:
+
+- `api/`: defines the **contract** between the operators and the Kubernetes API. Its versioned types describe the resources the controllers reconcile, while the shared types are reused across those APIs.
+
+  ```text
+  api/
+  ├── common/    # Describes shared quota, resource, and job-limit structures
+  ├── v1alpha1/  # Describes Workspace and ImageList resources
+  └── v1alpha2/  # Describes Tenant, Template, Environment, Instance, InstanceSnapshot, etc.
+  ```
+
+- `build/`: contains the recipes for building container images consumed by the deployment charts. These contexts keep image-specific dependencies and setup separate from the Go application code.
+
+- `cmd/`: contains the **entrypoints** for CrownLabs components. Each entry point loads its configuration, initializes the required clients and controllers or services, and starts the corresponding executable using implementation packages from `pkg/`.
+
+  ```text
+  cmd/
+  ├── bastion-operator/     # Entry point for the Bastion Operator
+  ├── examagent/            # Entry point for the Exam Agent
+  ├── instance-automation/  # Entry point for the Instance Automation controllers
+  ├── instance-operator/    # Entry point for the Instance Operator
+  ├── operator/             # Entry point for the main CrownLabs Operator
+  └── webssh/               # Entry point for the WebSSH component
+  ```
+
+- `deploy/`: packages the components for Kubernetes installation. Its charts configure the executables, and its CRDs establish the API types defined in `api/`; the parent CrownLabs chart composes these deployment units.
+
+  ```text
+  deploy/
+  ├── bastion/  # Deployment chart for the Bastion and WebSSH components
+  ├── crds/
+  ├── crownmail/  # Deployment chart for the CrownMail component
+  ├── exam-agent/  # Deployment chart for the Exam Agent
+  ├── instance-operator/  # Deployment chart for the Instance Operator and Instance Automation controllers
+  └── operator/  # Deployment chart for the main CrownLabs Operator
+  ```
+
+- `docs/`: supplements the component documentation with design and operational guidance. Use it to understand configuration choices and how platform behavior is implemented.
+
+- [`hack/`](hack/README.md): supports code generation and repository maintenance. Its templates are consumed by the generation targets defined in the root `Makefile`.
+
+- `pkg/`: contains the business logic used by the executables in `cmd/`. It is split into focused packages so controllers, resource construction, and shared services can be developed and tested independently.
+
+  ```text
+  pkg/
+  ├── activity/              # Activity tracking and logging
+  ├── clcontext/             # CrownLabs context management
+  ├── controller/
+  │   ├── common/            # Shared controller helpers
+  │   ├── instance/          # Admission validation; reconciliation is in pkg/instctrl/
+  │   ├── instancesnapshot/  # Admission validation; reconciliation is in pkg/instsnapctrl/
+  │   ├── pmp/               # PVC mirror provisioning
+  │   ├── sharedvolume/      # Reconciles SharedVolume resources
+  │   ├── tenant/            # Reconciles Tenant resources
+  │   └── workspace/         # Reconciles Workspace resources
+  ├── examagent/
+  ├── forge/                 # Helpers for building resources and related configuration
+  ├── imagelist/             # ImageList updater
+  ├── instautoctrl/          # Expiration, inactivity, submission, and termination reconcilers
+  ├── instctrl/              # Instance reconciler
+  ├── instsnapctrl/          # InstanceSnapshot reconciler
+  ├── sshctrl/               # Bastion SSH key and connection tracking controller
+  ├── storage/
+  ├── utils/                 # Shared utility functions and helpers for the various packages
+  └── webssh/
+  ```
+
+- `samples/`: provides concrete manifests that demonstrate how to create and configure the custom resources defined in `api/`. They are useful when exploring the APIs or preparing resources for a development cluster.
+
+- `tests/`: supplies Kubernetes resource fixtures for tests that need to exercise integration with external resource types. Most Go tests live alongside the implementation they cover in `pkg/`.
+
+- Root build and project files: coordinate the developer workflow, dependency management, and Kubebuilder metadata used by code generation and builds.
+
+  ```text
+  go.mod
+  go.sum
+  Makefile
+  PROJECT
+  ```
+
 ## How to deploy
 
-To simplify the deployment and the configuration of the different components, CrownLabs leverages an [Helm](https://helm.sh/) chart.
-More details about the chart and the entire deployment process are available in the [CrownLabs deployment README](../deploy/crownlabs/README.md).
-The following instructions, instead focus on the deployment of a single operator, for development/testing purposes.
+To simplify the overall deployment and the configuration of the different components, CrownLabs leverages an **Helm** chart.
+More details about the chart and the entire deployment process are available in the [CrownLabs deployment guide](../deploy/crownlabs/README.md).
 
-### Pre-requirements (instance-operator only)
+The following instructions, instead focus on the deployment of a **single operator**, for development/testing purposes.
 
-The only external requirement of the instance-operator is KubeVirt, which is responsible for the management of virtual machines on top of a Kubernetes cluster.
-Please, refer to the corresponding [README](../infrastructure/virtualization/README.md), for more information about the installation process.
+### Pre-requirements (not exhaustive)
+
+Before deploying an operator, make sure that your Kubernetes cluster meets the necessary requirements. This includes having the appropriate version of Kubernetes installed and ensuring that the cluster has sufficient resources to run the operator and its managed components.
+
+Each operator may have additional requirements. For instance, the instance-operator requires **KubeVirt** to be installed and properly configured, as it relies on KubeVirt for managing virtual machines within the Kubernetes cluster.
 
 ### Install the CRDs
 
@@ -30,7 +163,7 @@ make install
 ### Deploy the CrownLabs operators
 
 Thanks to the modularity of the Helm charts, it is possible to deploy each operator independently.
-The following guide focuses on the instance-operator, but it can be trivially adapted to the other components.
+The following guide focuses on the **instance-operator**, but it can be trivially adapted to the other components.
 
 First, it is necessary to configure the different parameters (e.g. number of replicas, URLs, credentials, ...), depending on the specific set-up.
 In particular, this operation can be completed creating a copy of the [default configuration](deploy/instance-operator/values.yaml), and customizing it with the suitable values.
@@ -48,7 +181,7 @@ helm upgrade crownlabs-instance-operator deploy/instance-operator \
   --install --create-namespace \
   --namespace crownlabs-instance-operator \
   --values path/to/configuration.yaml \
-  --set version=${VERSION}
+  --set image.tag=${VERSION}
 ```
 
 ## Instance Operator

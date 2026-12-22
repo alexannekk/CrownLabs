@@ -17,7 +17,7 @@ PreProdDeploy["`_crownlabs-pre-production_
 StagingDeploy["`_crownlabs-staging-123_
     Staging (PR-associated)`"]
 
-subgraph Controllers["CL Release Namespace"]
+subgraph Controllers["CL Release Namespace²"]
     direction TB
 
     subgraph Operator["`CL Operator
@@ -48,7 +48,7 @@ subgraph Controllers["CL Release Namespace"]
     end
 
     subgraph Others[" "]
-        FrontendController["CrownLabs Frontend"]
+        FrontendController["CrownLabs Frontend³"]
         WebSSHController["WebSSH"]
         QLKubeController["QLKube"]
     end
@@ -75,7 +75,9 @@ class Others,Others2 InvisibleStyle
 class Operator,InstOp,InstAutOp,BastionOp,FrontendController,WebSSHController,QLKubeController OperatorStyle
 ```
 
-¹More about the Gateway API architecture [here](gateway.md).
+¹More about the Gateway API architecture [here](gateway.md).  
+²For an overview of the CrownLabs operators and controllers, see the [operators README](../../operators/README.md).  
+³For more information about the CrownLabs Frontend, see the [frontend README](../../frontend/README.md).
 
 # How to deploy CrownLabs
 
