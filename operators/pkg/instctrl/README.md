@@ -1,87 +1,117 @@
 # Instance Operator
 
-Based on [Kubebuilder 2.3](https://github.com/kubernetes-sigs/kubebuilder.git), the operator implements the environment creation logic of CrownLabs.
+The Instance Operator reconciles CrownLabs `Instance` resources and manages the Kubernetes resources required by their environments.
 
-The next picture shows the general architecture of the Instance Operator.
-On the left you can see the controller (in blue) and the two CRDs used to describe the desired status (in green) and better detailed below.
-On the right you can see the set of resources that are created for each environment.
-It is divided into two parts, one representing the components that are created only in the persistent case (that will be analyzed in the _Persistent Feature_ section), while the other one is the set of resources created in both scenarios (i.e. the VirtualMachine Instance itself and the components useful to connect to it, e.g. secret, service, and HTTPRoute).
+## Environment Architectures
+
+The following diagrams show the *container-based* and *VM-based* environment flows separately. In both, the Instance references a Template and the Instance Controller reconciles the Instance and its environment. 
+
+### Container-based environment
+
+For a container-based environment, the Instance Controller reconciles a `Deployment`, which manages the environment Pod. Persistent container environments additionally get a PVC mounted by the Deployment. 
 
 ```mermaid
 flowchart LR
-    %% Styling
-    classDef blue fill:#5eb5ff,stroke:#111111,stroke-width:1.5px,color:#111111,rx:4,ry:4;
-    classDef green fill:#a8f05a,stroke:#111111,stroke-width:1.5px,color:#111111,rx:4,ry:4;
-    classDef orange fill:#ffb25e,stroke:#111111,stroke-width:1.5px,color:#111111,rx:4,ry:4;
-    classDef gray fill:#c6c6c6,stroke:#111111,stroke-width:1.5px,color:#111111,rx:4,ry:4;
-    classDef red fill:#f05454,stroke:#111111,stroke-width:1.5px,color:#111111,rx:4,ry:4;
 
-    %% External nodes
-    InstOp["Instance Operator"]:::blue
-    Template["Template"]:::green
-    Instance["Instance"]:::green
+InstanceController["Instance Controller"]:::ControllerStyle
+Template["Template"]:::CustomResourceStyle
+InstanceCR["`Instance CR
+    _instance: bar_`"]:::CustomResourceStyle
+Gateway["Gateway"]:::ResourceStyle
 
-    %% Environment subgraph
-    subgraph Env["Environment"]
-        direction TB
+subgraph EnvContainer["`Instanced Environment _(container-based)_`"]
+    direction TB
+    Deployment["Deployment"]:::ResourceStyle
+    ContainerPod["Environment Pod"]:::PodStyle
+    Service["Service"]:::ResourceStyle
+    HTTPRoute["HTTPRoute"]:::ResourceStyle
 
-        subgraph Persistent["Persistent"]
-            direction TB
-            CDI["CDI Operator"]:::blue
-            DV["Datavolume"]:::green
-            Importer["Importer Pod"]:::orange
-            PVC["PVC"]:::gray
-            VM["VM"]:::gray
-        end
-
-        Ingress["Ingress"]:::gray
-        Secret["Secret"]:::gray
-        Service["Service"]:::gray
-
-        OAuth["Oauth2-proxy components"]:::gray
-        OAuthDeploy["Oauth2-proxy deployment"]:::gray
-        OAuthIngress["Oauth2-proxy Ingress"]:::gray
-        OAuthService["Oauth2-proxy Service"]:::gray
-
-        VMI["VMI"]:::red
+    subgraph PersistentContainer["Persistent storage"]
+        ContainerPVC["PVC"]:::ResourceStyle
     end
+end
 
-    %% Relationships
-    InstOp -->|Watch| Instance
-    Instance -->|Refers to| Template
+InstanceController -. reconciles .-> InstanceCR
+InstanceController -. creates .-> Deployment
+InstanceCR -. references .-> Template
+InstanceCR -. includes ...-> EnvContainer
+Deployment -. manages .-> ContainerPod
+Deployment -->|mounts| ContainerPVC
+Service -->|routes to| ContainerPod
+HTTPRoute -->|routes to| Service
+HTTPRoute -. attaches to .-> Gateway
 
-    InstOp -.->|"Watch / Create (persistent case)"| DV
-    InstOp -->|Creates| VM
-    InstOp -->|Creates| Ingress
-    InstOp -->|Creates| Secret
-    InstOp -->|Creates| Service
-    InstOp -->|Creates| OAuth
-    InstOp -.->|"Create (non persistent case)"| VMI
+classDef ControllerStyle stroke:#FF8000,rx:12,ry:12,fill:none
+classDef CustomResourceStyle stroke:#FF0000,rx:12,ry:12,fill:none
+classDef ResourceStyle stroke:#808080,rx:12,ry:12,fill:none
+classDef PodStyle fill:#00008B,stroke:#000066,color:#FFFFFF,rx:12,ry:12
+classDef EnvironmentStyle stroke:#A865B5,rx:12,ry:12,fill:none,stroke-dasharray:8
+classDef PersistentStyle stroke:#808080,rx:12,ry:12,fill:none,stroke-dasharray:8
 
-    Instance -->|Spawns| Env
-
-    CDI -->|Watch| DV
-    CDI -->|Creates| Importer
-    DV -->|"Import Image"| PVC
-    Importer --- DV
-    PVC -->|"Give Storage"| VM
-
-    VM -->|Creates| VMI
-
-    OAuth --> OAuthDeploy
-    OAuth --> OAuthIngress
-    OAuth --> OAuthService
-
-    %% Subgraph borders
-    style Env fill:#ffffff,stroke:#111111,stroke-width:1.5px,rx:25,ry:25,color:#111111
-    style Persistent fill:#ffffff,stroke:#111111,stroke-width:1.2px,stroke-dasharray:4 4,rx:20,ry:20,color:#111111
+class EnvContainer EnvironmentStyle
+class PersistentContainer PersistentStyle
 ```
 
-Upon the creation of an *Instance*, the operator triggers the creation of the following components:
-* Kubevirt VirtualMachine Instance and the logic to access the noVNC instance inside the VM (i.e. Service and HTTPRoute)
-* A [DataVolume](https://github.com/kubevirt/containerized-data-importer/blob/main/doc/datavolumes.md) (only in case of persistent VMs). It wraps a Persistent Volume Claim (PVC), and takes care of initializing it with the content of the selected VM image through an importer pod.
+### VM-based environment
 
-All those resources are bound to the Instance life-cycle via the [OwnerRef property](https://kubernetes.io/docs/concepts/workloads/controllers/garbage-collection/)
+VM environments use a cloud-init `Secret`. For a non-persistent VM, the Instance Controller creates the VMI directly; for a persistent VM, it creates a `VirtualMachine`, which creates and manages the VMI. Persistent VM storage is provided by a [DataVolume](https://github.com/kubevirt/containerized-data-importer/blob/main/doc/datavolumes.md) backed by a PVC. CDI (*Containerized Data Importer*) Controller watches the DataVolume and manages importing the selected VM image into that storage, using an importer Pod.
+
+```mermaid
+flowchart LR
+
+InstanceController["Instance Controller"]:::ControllerStyle
+CDI["CDI Operator"]:::ControllerStyle
+Template["Template"]:::CustomResourceStyle
+InstanceCR["`Instance CR
+    _instance: bar_`"]:::CustomResourceStyle
+Gateway["Gateway"]:::ResourceStyle
+
+subgraph EnvVM["`Instanced Environment _(VM-based)_`"]
+    direction TB
+    Secret["Cloud-init Secret"]:::ResourceStyle
+    VMI["VMI"]:::ResourceStyle
+    VirtLauncherPod["Virt-Launcher Pod"]:::PodStyle
+    Service["Service"]:::ResourceStyle
+    HTTPRoute["HTTPRoute"]:::ResourceStyle
+
+    subgraph PersistentVM["Persistent VM resources"]
+        direction TB
+        VM["VirtualMachine"]:::ResourceStyle
+        DV["DataVolume"]:::ResourceStyle
+        Importer["Importer Pod"]:::ResourceStyle
+        PVC["PVC"]:::ResourceStyle
+    end
+end
+
+InstanceController -. reconciles .-> InstanceCR
+
+InstanceCR -. references .-> Template
+InstanceCR -. includes .-> EnvVM
+InstanceController -. creates (persistent case) .-> VM
+InstanceController -. creates (non-persistent case) .-> VMI
+VM -. creates .-> VMI
+VMI -. runs in .-> VirtLauncherPod
+Service -->|routes to| VirtLauncherPod
+HTTPRoute -->|routes to| Service
+HTTPRoute -. attaches to .-> Gateway
+VM -->|uses as disk| DV
+DV -->|backed by| PVC
+Importer -->|imports image into| PVC
+CDI -. watches ..-> DV
+CDI -. creates .-> Importer
+
+classDef ControllerStyle stroke:#FF8000,rx:12,ry:12,fill:none
+classDef CustomResourceStyle stroke:#FF0000,rx:12,ry:12,fill:none
+classDef ResourceStyle stroke:#808080,rx:12,ry:12,fill:none
+classDef PodStyle fill:#00008B,stroke:#000066,color:#FFFFFF,rx:12,ry:12
+classDef EnvironmentStyle stroke:#A865B5,rx:12,ry:12,fill:none,stroke-dasharray:8
+classDef PersistentStyle stroke:#808080,rx:12,ry:12,fill:none,stroke-dasharray:8
+
+class EnvVM EnvironmentStyle
+class PersistentVM PersistentStyle
+```
+
+Managed resources are associated with the Instance using [owner references](https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/) where applicable.
 
 ### Gateway API & Exposition Flags
 
@@ -89,12 +119,12 @@ The Instance Operator exposes VM and container instances through Gateway API `HT
 
 #### Runtime Configuration Flags
 The Instance Operator behavior is configured through the following runtime command-line flags:
-* `--gateway-api-refs-values`: Specifies the target Gateway reference in `<gateway-namespace>/<gateway-name>` format (e.g., `crownlabs-production/crownlabs-main`). The operator parses this string to extract the target namespace and name to populate the `parentRef` field of the `HTTPRoute`. Note that this is a **strictly syntactic parser**: it only validates the format (the presence of the slash separator) but performs no semantic checks. It does not verify if the specified namespace or Gateway actually exist in the cluster. This avoids hardcoding internal names and guarantees maximum flexibility and decoupling from the Gateway's lifecycle.
+* `--gateway-api-refs-values`: Specifies the target Gateway reference in `<gateway-namespace>/<gateway-name>` format (e.g., `crownlabs-production/crownlabs-main`). The parser requires exactly one slash and non-empty namespace and name; it trims surrounding whitespace. It does not check whether the referenced namespace or Gateway exists in the cluster.
 
 #### Exposition Enablement Mechanics
 To manage the exposure state of services dynamically without destroying or recreating the underlying workloads, CrownLabs uses toggle mechanisms:
 * **For WebSSH Bastion**: Controlled via the Helm chart parameter `webssh.expositionEnabled` (which acts as the `exposition enable` flag). Enabling or disabling it toggles the generation of the `HTTPRoute` resource, allowing or blocking external SSH access while the Bastion daemon pods remain running.
-* **For Instances (VMs/Containers)**: Controlled via the `running` field in the `InstanceSpec`. For non-persistent environments, when `running` is set to `false`, the operator tears down the exposition objects (`HTTPRoute` and `Service`) to make the instance unreachable, while preserving the environment specification so it can be re-exposed later without data loss.
+* **For Instances (VMs/Containers)**: When `running` is `false`, the operator removes the environment's exposition objects (`HTTPRoute` and `Service`). The effect on the workload itself depends on the environment type and persistence setting; for example, a persistent VM is stopped, while a non-persistent VM is not deleted by this toggle.
 
 #### Modular Refactoring: GUI Exposition Functions
 To abstract the HTTP route management, all internal GUI exposure path helper functions use the `Exposition` naming:
@@ -104,9 +134,7 @@ To abstract the HTTP route management, all internal GUI exposure path helper fun
 * `ExpositionGuiStatusInstanceURL`: composes the root instance URL.
 
 #### Controller & Reconciler Logic
-The support for Gateway API resources (such as `HTTPRoute`) was implemented by extending the pre-existing reconciliation builder (`ctrl.NewControllerManagedBy(mgr)` in `SetupWithManager`) rather than introducing a separate Gateway-API builder.
-When `--gateway-api-mode` is enabled, Gateway API resources are conditionally registered to the controller builder (`bld.Owns(&gatewayv1.HTTPRoute{})`).
-This establishes a controller reference, ensuring that any modifications to the exposed resources in the cluster automatically trigger a reconciliation loop in the operator to restore the correct deployment state.
+`HTTPRoute` resources are created and reconciled as part of Instance reconciliation, but the Instance controller does not watch them. Its builder watches `Instance`, owns `Deployment`, `VirtualMachine`, `PersistentVolumeClaim`, and `Service` resources, and explicitly watches `VirtualMachineInstance` resources.
 
 #### Exposition Accepted Status (`expositionAccepted`)
 The Instance Custom Resource Definition (CRD) includes the boolean status field `expositionAccepted` under each environment in `.status.environments[].expositionAccepted`.
@@ -136,12 +164,10 @@ Provided that the CDI Operator has been deployed, the Instance Operator spawns a
 
 Focusing on the resources created by the controller, it is worth highlighting that in the persistent case the Instance Operator instantiates a KubeVirt VirtualMachine object instead of a simple VirtualMachineInstance one. Indeed, this design choice allows to delegate the start and stop process of a VM to KubeVirt itself. Hence, a persistent VM can be easily stopped and started again modifying the `running` field of the Instance resource (optionally through the graphical user interface).
 
-It is important to notice that the Instance Operator has to watch not only Instance resources but also the DataVolumes associated to them. In other words when an Instance or a DataVolume is modified, the controller is triggered and it starts a reconcile process in order to achieve a consistent state in the cluster. Since only one specific change in the DataVolume is important (i.e., when the status Phase becomes Succeeded) and a lot of changes in the Instance do not need controller actions (e.g., those affecting the status) a [Predicate](https://sdk.operatorframework.io/docs/building-operators/golang/references/event-filtering/) has been used. That function acts before the reconcile, working as a filter and letting the reconcile function be called only in the cases explained before.
-
-Focusing now on the operator workflow, once the Instance is deployed, the controller starts creating a DataVolume, which triggers the CDI controller that generates two resources: the PVC and the importer pod.
+The Instance controller does not watch DataVolumes or filter their events with a predicate. During reconciliation of a persistent VM environment, it creates the DataVolume and VirtualMachine; CDI watches the DataVolume and manages the associated PVC and image import.
 The PVC represents a request for a PersistentVolume (PV). In other words thanks to the PVC a persistent disk is created and reserved for the VM.
 
-The aim of the importer pod is to extract an image (in this case from a docker registry where it is saved) and load it inside the PVC. This process, depending on the size of the image, can take some minutes. Once the import is completed, the Phase of the DataVolume becomes Succeeded and the Instance Operator wakes up so that all the other resources are created.
+The CDI import process loads the selected image into the PVC and can take several minutes, depending on the image size. KubeVirt uses the DataVolume-backed storage for the VM.
 
 N.B. The process of creating a persistent VirtualMachine can take, as said, a bit more time with the respect to a normal one (5-10 mins). However when you restart the VM you will not have to wait such time.
 
@@ -162,19 +188,11 @@ But more specifically:
 
 ## Instance Activity Tracking
 
-To provide a consistent and up-to-date view of instance utilization, the Instance Operator performs a periodic, lightweight check on all running instances.
-This feature queries Prometheus to retrieve the latest usage metrics (evaluating traffic from Nginx, WebSSH, and direct SSH connections) and updates the `crownlabs.polito.it/last-activity` annotation on the Instance resource accordingly. 
-
-Key aspects of this feature include:
-- **Universal tracking:** The activity of all instances is monitored, regardless of whether inactivity or cleanup policies are configured in their respective templates.
-- **Randomized reconciliation (Jitter):** To prevent "thundering herd" effects on Prometheus when a large number of instances are running, the operator schedules the next activity check at a randomized interval defined by the `minLastActivityRequeueTime` and `maxLastActivityRequeueTime` Helm parameters.
-- **Non-blocking behavior:** If Prometheus is unreachable or queries fail, the operator silently skips the activity update without disrupting the core reconciliation flow of the instance.
-
-This mechanism acts as a reliable source of truth for the instance's last activity, which can then be safely consumed by the Instance Automation Operator (or other external tools) for lifecycle management.
+Last-activity tracking is handled by the separate Instance Automation Operator, not by `instctrl`. For running instances, that controller can query Prometheus for Nginx, WebSSH, and SSH activity and update the `crownlabs.polito.it/last-activity` annotation. It refreshes activity before applying inactivity policies and schedules randomized requeues using its configured minimum and maximum intervals. If Prometheus is unavailable or a query fails, the error is logged and returned for reconciliation retry; the failure is not silently ignored. See the [inactivity and expiration documentation](../../docs/inactivity-expiration-instance.md) for details.
 
 ## Build from source
 
-The Instance Operator requires Golang 1.16 and `make`. To build the operator:
+Use the Go version declared in `go.mod` and build the operator with:
 
 ```bash
 go build ./cmd/instance-operator/main.go
