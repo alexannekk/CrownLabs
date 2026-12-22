@@ -26,12 +26,12 @@ subgraph Controllers["CL Release Namespace²"]
         WorkspaceController["Workspace Controller"]
         ShVolController["Shared Volume Controller"]
         PMPController["PMP Controller"]
+        InstanceSnapshotController["Instance Snapshot Controller"]
     end
 
     subgraph InstOp["`Instance Operator
     (_operator-selector = prod_)`"]
         InstanceController["Instance Controller"]
-        InstanceSnapshotController["Instance Snapshot Controller"]
     end
 
     subgraph InstAutOp["`Instance Automation Controller

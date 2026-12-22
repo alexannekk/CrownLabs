@@ -8,24 +8,23 @@ CrownLabs is composed of multiple business components that handle different aspe
 
 ### CrownLabs Operator
 
-The main operator manages tenant and workspace resources, shared volumes, and cross-namespace PVC provisioning. Its controllers are implemented in the `operator` process.
+The main operator manages the majority of the CrownLabs platform's core resources, including tenants, workspaces, shared volumes, and cross-namespace PVC provisioning. Its controllers are implemented in the `operator` package.
 
 - **Tenant Controller**: creates tenant namespaces, permissions, personal storage, and corresponding Keycloak users.
 - **Workspace Controller**: manages workspace namespaces and permissions, and creates the corresponding Keycloak roles.
 - **Shared Volume Controller**: reconciles `SharedVolume` resources and provisions their persistent storage.
 - **PMP Controller (PVC Mirror Provisioner)**: provisions PVCs that mirror storage from another namespace.
-- **Image List Updater**: synchronizes image catalogs from container registries and public snapshots. It runs within the main operator; see [its dedicated section](#crownlabs-image-list-updater).
+- **Instance Snapshot Controller**: creates reusable disk snapshots by cloning instance volumes; see the [InstanceSnapshot Controller documentation](pkg/instsnapctrl/README.md) for details.
 
 ### Instance Operator
 
-The instance operator creates and manages VM and container instances and the Kubernetes resources needed to run and access them. See the [Instance Operator documentation](pkg/instctrl/README.md) for details.
+The instance operator creates and manages VM and container instances, including the Kubernetes resources needed to run and access them. Its controller is implemented in the `instctrl` package.
 
-- **Instance Controller**: creates and manages VM and container instances, including the resources needed to access them.
-- **Instance Snapshot Controller**: creates reusable disk snapshots by cloning instance volumes; see the [InstanceSnapshot Controller documentation](pkg/instsnapctrl/README.md).
+- **Instance Controller**: creates and manages the environment for VM and container instances; see the [Instance Controller documentation](pkg/instctrl/README.md) for details.
 
 ### Instance Automation Controller
 
-This controller automates instance lifecycle management and exam workflows. More detail is available in the [Instance Automation Operator documentation](pkg/instautoctrl/README.md).
+This controller automates instance lifecycle management and exam workflows. Its controllers are implemented in the `instautoctrl` package. More details are available in the [Instance Automation Operator documentation](pkg/instautoctrl/README.md).
 
 - **Expiration Controller**: deletes instances when their configured lifetime expires.
 - **Inactivity Controller**: pauses or deletes instances that have been unused for the configured period.
@@ -34,7 +33,7 @@ This controller automates instance lifecycle management and exam workflows. More
 
 ### Bastion Operator and SSH access
 
-The Bastion chart bundles the SSH access components and their controller:
+The Bastion chart bundles the SSH access components and their controller. Its controller is implemented in the `sshctrl` package.
 
 - **SSH Bastion**: provides the SSH service used to connect to instances.
 - **Bastion Controller**: synchronizes tenant SSH keys and tracks forwarded SSH connections for monitoring; see the [SSH bastion documentation](pkg/sshctrl/README.md).
@@ -42,6 +41,10 @@ The Bastion chart bundles the SSH access components and their controller:
 ### WebSSH
 
 WebSSH is a standalone WebSocket bridge that lets users connect to instances over SSH from their browser. It is deployed alongside the bastion components.
+
+### Image List Updater
+
+The Image List Updater synchronizes image catalogs from container registries and public snapshots. It runs within the main operator and ensures that the available images are up-to-date for instance provisioning. 
 
 ### Exam Agent
 
