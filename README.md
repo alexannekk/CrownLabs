@@ -48,7 +48,7 @@ It omits low-level components and services associated with cluster operation, su
 ```mermaid
 flowchart LR
 
-User@{shape: trap-b, label: "User Browser⁵"}
+User@{shape: trap-b, label: "User Browser³"}
 
 subgraph Cluster["Kubernetes Cluster"]
     %% Cells
@@ -58,8 +58,8 @@ subgraph Cluster["Kubernetes Cluster"]
     %% subgraphs
     subgraph ReleaseNS["CL Release Namespace¹"]
         Controllers@{shape: docs, label: "Controller Set¹"}
-        Frontend["Frontend-app⁵"]:::FrontendStyle
-        GraphQL["GraphQL Relay⁶"]
+        Frontend["Frontend-app³"]:::FrontendStyle
+        GraphQL["GraphQL Relay⁴"]
         Bastion["SSH Bastion"]
     end
     WorkspaceCR["`Workspace CR
@@ -67,7 +67,7 @@ subgraph Cluster["Kubernetes Cluster"]
         _workspace: abc_`"]:::CustomResourceStyle
     Controllers -- manages --> WorkspaceCR
     subgraph WorkspaceNS["`Workspace Namespace:
-    _workspace-abc_ ⁴`"]
+    _workspace-abc_`"]
         direction LR
         TemplateCR["`Template CR
             template: _foo_`"]:::CustomResourceStyle
@@ -75,7 +75,7 @@ subgraph Cluster["Kubernetes Cluster"]
     TenantCR["`Tenant CR
         [cluster-wide]
         _tenant: xyz-efg_`"]:::CustomResourceStyle
-    subgraph TenantNS["`Tenant Namespace: _tenant-xyz-efg_ ³`"]
+    subgraph TenantNS["`Tenant Namespace: _tenant-xyz-efg_`"]
         InstanceCR["`Instance CR
             _instance: bar_`"]:::CustomResourceStyle
         InstanceEnv@{shape: docs, label: "bar Environments"}
@@ -127,12 +127,10 @@ class TenantNS TenantNSStyle
 class Cluster ClusterStyle
 ```
 
-¹More about how to deploy CrownLabs [here](deploy/crownlabs/README.md).  
-²The Envoy Gateway Data Plane includes the external LoadBalancer and Envoy Proxy, which process and forward incoming traffic. See the [Gateway API architecture documentation](deploy/crownlabs/gateway.md) for details.  
-³More about Tenant soon.  
-⁴More about Workspace soon.  
-⁵More about Frontend [here](frontend/README.md).  
-⁶More about QLKube [here](qlkube/README.md).
+¹More about how to deploy CrownLabs [here](deploy/crownlabs/README.md).<br>
+²The Envoy Gateway Data Plane includes the external LoadBalancer and Envoy Proxy, which process and forward incoming traffic. See the [Gateway API architecture documentation](deploy/crownlabs/gateway.md) for details.<br>
+³More about Frontend [here](frontend/README.md).<br>
+⁴More about QLKube [here](qlkube/README.md).
 
 ### Graph Legend:
 
