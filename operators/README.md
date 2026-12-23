@@ -8,11 +8,11 @@ Crownlabs has several components, mostly operators, which may need to be configu
 
 ### CrownLabs Operator
 
-The main operator manages the majority of the CrownLabs platform's core resources, including tenants, workspaces, shared volumes, and cross-namespace PVC provisioning. Its controllers are implemented in the `operator` package.
+The main operator manages the majority of the CrownLabs platform's core resources, including tenants, workspaces, shared volumes, and cross-namespace PVC provisioning. Its controllers are mainly implemented in the `operator` package.
 
-- **Tenant Controller**: creates tenant namespaces, permissions, personal storage, and corresponding Keycloak users; see the [Tenant Controller README](pkg/controller/tenant/README.md).
-- **Workspace Controller**: manages workspace namespaces and permissions, and creates the corresponding Keycloak roles; see the [Workspace Controller README](pkg/controller/workspace/README.md).
-- **Instance Admission Webhook**: validates Instance quotas and volume sources; see [Instance Admission Webhook](#instance-admission-webhook).
+- **Tenant Controller**: creates tenant namespaces, permissions, personal storage, and corresponding Keycloak users; see the [Tenant Controller documentation](pkg/controller/tenant/README.md) for details.
+- **Workspace Controller**: manages workspace namespaces and permissions, and creates the corresponding Keycloak roles; see the [Workspace Controller documentation](pkg/controller/workspace/README.md) for details.
+- **Instance Admission Webhook**: validates Instance quotas and volume sources.
 - **Shared Volume Controller**: reconciles `SharedVolume` resources and provisions their persistent storage.
 - **PMP Controller (PVC Mirror Provisioner)**: provisions PVCs that mirror storage from another namespace.
 - **Instance Snapshot Controller**: creates reusable disk snapshots by cloning instance volumes; see the [InstanceSnapshot Controller documentation](pkg/instsnapctrl/README.md) for details.
@@ -38,7 +38,7 @@ This controller automates instance lifecycle management and exam workflows. Its 
 The Bastion chart bundles the SSH access components and their controller. Its controller is implemented in the `sshctrl` package.
 
 - **SSH Bastion**: provides the SSH service used to connect to instances.
-- **Bastion Controller**: synchronizes tenant SSH keys and tracks forwarded SSH connections for monitoring; see the [SSH bastion documentation](pkg/sshctrl/README.md).
+- **Bastion Controller**: synchronizes tenant SSH keys and tracks forwarded SSH connections for monitoring; see the [SSH bastion documentation](pkg/sshctrl/README.md) for details.
 
 ### WebSSH
 
