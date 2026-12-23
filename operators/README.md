@@ -10,8 +10,9 @@ Crownlabs has several components, mostly operators, which may need to be configu
 
 The main operator manages the majority of the CrownLabs platform's core resources, including tenants, workspaces, shared volumes, and cross-namespace PVC provisioning. Its controllers are implemented in the `operator` package.
 
-- **Tenant Controller**: creates tenant namespaces, permissions, personal storage, and corresponding Keycloak users.
-- **Workspace Controller**: manages workspace namespaces and permissions, and creates the corresponding Keycloak roles.
+- **Tenant Controller**: creates tenant namespaces, permissions, personal storage, and corresponding Keycloak users; see the [Tenant Controller README](pkg/controller/tenant/README.md).
+- **Workspace Controller**: manages workspace namespaces and permissions, and creates the corresponding Keycloak roles; see the [Workspace Controller README](pkg/controller/workspace/README.md).
+- **Instance Admission Webhook**: validates Instance quotas and volume sources; see [Instance Admission Webhook](#instance-admission-webhook).
 - **Shared Volume Controller**: reconciles `SharedVolume` resources and provisions their persistent storage.
 - **PMP Controller (PVC Mirror Provisioner)**: provisions PVCs that mirror storage from another namespace.
 - **Instance Snapshot Controller**: creates reusable disk snapshots by cloning instance volumes; see the [InstanceSnapshot Controller documentation](pkg/instsnapctrl/README.md) for details.
@@ -184,289 +185,27 @@ helm upgrade crownlabs-instance-operator deploy/instance-operator \
   --set image.tag=${VERSION}
 ```
 
-## Operator
+## Instance Admission Webhook
 
-The tenant operator manages users inside the Crownlabs cluster, its workflow is based upon 2 CRDs:
+The main operator's Instance admission webhook synchronously validates resource availability when an Instance is created or resumed. It also validates Instance volume sources. Its implementation is in [`validator.go`](pkg/controller/instance/webhook/validator.go); the webhook is registered by [`cmd/operator/instance.go`](cmd/operator/instance.go) when webhooks are enabled.
 
-- `Tenant`: represents a CrownLabs user (i.e. a student or a professor), describing the basic contact information and the Workspaces he is granted access to.
-- `Workspace`: represents the collection of related `Templates` (e.g. those belonging to the same course)
+### Workspace and personal-workspace quotas
 
-### Main actions performed by the operator
+For each new Instance, the webhook loads its Template and checks the quota of the Workspace that owns that Template. For Personal Workspace Templates, it instead checks the requesting Tenant's `spec.personalWorkspace` quota. On update, it runs these checks when a paused Instance is being resumed; ordinary updates and pauses do not trigger quota validation.
 
-The operator executes some actions to setup cluster and external resources to allow users to operate properly.
+The usage calculation starts with the Instance being admitted, then adds each other running Instance in the same Tenant namespace that belongs to the same Workspace. Suspended Instances are excluded. For those Instances, the webhook sums the declared resource specifications of all environments in their Templates; it compares Instance count, CPU, memory, disk, and each requested extended resource against the Workspace quota. This is quota accounting from Template declarations, not a measurement of live consumption. If a requested extended resource is absent from `otherResources`, its quota is treated as zero.
 
-- To maintain consistency inside and outside the cluster, actions are executed
-  - after every update on the `Tenant` or `Workspace` resource
-  - after every update on the cluster resources managed by the operator itself.
-  - periodically, (i.e. in a range between 1 and 2 hours since the last update)
-- When performing the actions, the operator utilizes a `fail-fast:false` strategy. Hence, if an action fails (e.g. due to Keycloak being temporarily offline), the operator does not stop and tries to execute all the other independent actions.
-- PVCs for the users personal storage are all created in the same namespace, specified by the `--mydrive-pvcs-namespace` parameter of the operator, and different from the namespace of the user.
-This prevents the loss of the user data after the deletion of the user account, which removes also the namespace of the user itself and all the resources therein.
-- The PVCs for the users personal storage have a size specified via the `--mydrive-pvcs-size` parameter, with default value `1Gi`.
+This per-Workspace check allows the same Tenant to use separate allowances for different Workspaces, in addition to the Personal Workspace allowance. The quota fields and Workspace example are documented in [Workspace resource quotas](pkg/controller/workspace/README.md#workspace-resource-quotas); the Personal Workspace field and the Tenant-wide aggregate quota are documented in [the Tenant Controller README](pkg/controller/tenant/README.md#aggregate-tenant-resourcequota).
 
-The actions performed by the operator are the following:
+### Admission and namespace-wide safety net
 
-- `Tenant` ([details](pkg/controller/tenant/))
-  - update the tenant resource with labels for firstName and lastName
-  - create or update some cluster resources:
-    - namespace: to host all cluster resources related to the tenant. The Tenant Operator reconciles namespace labels combining two parts:
-      - **Static Labels**: Common labels loaded once at operator startup.
-      - **Dynamic Labels**: Labels evaluated dynamically during the reconciliation loop for each specific tenant resource.
-    - resourceQuota; to limit resources used by the tenant
-    - roleBindings: to allow user to manage own instances
-    - clusterRole: to allow user to watch own resource
-    - clusterRoleBinding: to bind the above cluster role
-    - networkPolicies:
-      - one to allow to send/receive traffic to own instances
-      - one to deny send/receive traffic to instances of other users
-    - persistentVolumeClaim: for the user's personal storage, the persistentVolume is dynamically provisioned by Rook-NFS
-    - secret: to store the parameters to connect to the user's personal storage via NFS
-      - serverName: the DNS name of the service for the NFS server
-      - path: the pseudo-path to the user's folder
-  - check if the tenant subscribed to non-existing workspaces, in case some are found add to the tenant status
-  - append a label for each subscribed workspace that exists
-  - create or update the corresponding user in keycloak and assign him/her a role for each subscribed workspace
-  - send an email to the tenant when it is added to or removed from a workspace ([details](#workspace-notifications))
-  - delete all managed resources upon tenant deletion
-- `Workspace` ([details](pkg/controller/workspace/))
-  - create or update some cluster resources
-    - namespace: to host all other cluster resources related to the workspace
-    - clusterRoleBinding: to allow managers of the workspace to interact with all instances inside the workspace
-    - roleBindings
-      - one to allow users inside the workspace to view the available templates
-      - one to allow managers of the workspace to edit templates of the workspace
-  - create the corresponding keycloak roles to allow tenant to consume them
-  - delete all managed resources upon workspace deletion
-  - upon deletion, unsubscribe all tenants which previously subscribed to the workspace
-- `Instance` ([details](pkg/controller/instance/))
-  - ensures that the tenant has enough resources for the instance in the workspace, using a webhook
+The validating webhook configuration intercepts `CREATE` and `UPDATE` requests for `Instance` resources in namespaces matching the operator's configured `targetLabel`, with `failurePolicy: Fail`. Quota validation runs on creation and when an update resumes a paused Instance; ordinary updates and pauses skip the quota check. A rejection fails the API request before the change is persisted. See [`k8s-webhook-config-validating.yaml`](deploy/operator/templates/k8s-webhook-config-validating.yaml).
 
-### Keycloak integration
-The operator integrates with Keycloak to manage the users and roles of the CrownLabs platform.
-In order to connect to Keycloak, a dedicated Keycloak client is required, which can be created using the Keycloak admin console, and some authorization needs to be granted to the client.
-More information are available in the [dedicated page](./Keycloak.md).
+The webhook's per-Workspace check and Kubernetes `ResourceQuota` serve different purposes. All of a Tenant's Instances share one namespace, so the Tenant controller creates a namespace-wide `ResourceQuota` by summing the Tenant's subscribed Workspace quotas and Personal Workspace quota. Kubernetes enforces this aggregate limit on resource requests, limits, storage, Instance count, and extended resources. Its Instance count includes paused objects, unlike the Workspace admission check. The aggregate quota is a namespace-wide safety barrier, not a replacement for the more specific Workspace admission check; see [Tenant aggregate quotas](pkg/controller/tenant/README.md#aggregate-tenant-resourcequota).
 
-### Instance quota validation
-The operator guarantees that a tenant does not use more resources than those made available by a workspace.
+The Instance Operator separately handles Kubernetes quota failures that occur during environment provisioning, including failures reported while creating a PVC, Deployment, or VMI. It marks the affected environment `ResourceQuotaExceeded` and retries after one minute. This is runtime recovery, not another admission validation; see [Instance phase and retries](pkg/instctrl/README.md#instance-phase-and-retries).
 
-Since all instances created by a tenant are placed in the same namespace regardless of the (CrownLabs) workspace they belong to, the `ResourceQuota` parameter created by the tenant operator represents only a _last resort_ global security barrier.
-The operator creates a validation webhook that is triggered when an instance is created or resumed (after been paused), hence updating the amount of used resources, and ensuring that those do not exceed the resource quota.
-
-Each user can therefore leverage the resources granted by the workspace his pods belongs to.
-In other words, a user can consume a quota Q1 for all the pods belonging to workspace W1, a quota Q2 for all the pods belonging to workspace W2, and more.
-Furthermore, a further quota (e.g., QP) is specified for the pods belonging to his Personal Workspace.
-
-To increase the resources available to a Tenant in their personal workspace, you must modify the `personalWorkspace` field in the Tenant CR.
-
-### Workspace notifications
-With `--enable-workspace-notifications`, the operator emails a tenant when it becomes a `user` or `manager` of a workspace, and when it is removed from it, using the `tenant_workspace_added_notification.yaml` and `tenant_workspace_removed_notification.yaml` [crownmail](pkg/utils/mail/README.md) templates.
-Candidates are not notified until their request is approved (nor if it is rejected), and base workspaces (`--base-workspaces`) are never notified.
-Tenants are notified only once they have verified their email address in Keycloak (whatever `--wait-user-verification`), and then about all their current workspaces. Keycloak does not tell the operator about the verification: it is noticed at the next reconcile of the tenant, usually triggered by its first login to the frontend (which sets `spec.lastLogin`), otherwise by the periodic requeue (`--reschedule-min`/`--reschedule-max`, 1 to 7 days by default). Without Keycloak, tenants are notified anyway.
-Deleting a workspace removes all its tenants, so each of them receives a removal email.
-
-Each workspace the tenant has been notified about has its own annotation on the Tenant, `notified-workspace.crownlabs.polito.it/<workspace>`, whose value is the time the addition was recorded (RFC 3339, e.g., `2026-11-18T10:30:00Z`):
-
-- The annotation is created once the email about joining the workspace has been sent, and deleted once the email about leaving it has been sent, so being added again sends a new email (and records a new time).
-- A failed email leaves the annotation of that workspace unchanged, so it is retried at the next reconcile, without affecting the tenant readiness.
-- An annotation for a workspace the tenant is not part of is treated as a removal: it is deleted, and a removal email is sent. To mark a workspace as already notified (e.g., in a bulk import), set its annotation in the same request that adds the tenant to the workspace, or keep notification disabled for the first reconciliation run (in order to update annotations).
-- The annotations are kept up to date in the same way even when notifications are disabled, so enabling them never sends emails for earlier changes.
-  In that case, the value is prefixed by `dry-run:` (e.g., `dry-run:2026-11-18T10:30:00Z`), to tell that no email was sent, and the timestamp is when the operator detected the addition (shortly after the tenant was added, as the change triggers a reconcile).
-- Any workspace without an annotation is notified, including those of the tenants created before this feature. To avoid emailing all of them, **deploy the first version with notifications disabled**, so that the operator records their current workspaces without sending any email, and enable notifications afterwards.
-
-### Usage
-
-```
-go run cmd/operator/main.go\
-      --target-label=crownlabs.polito.it/operator-selector=local\
-      --keycloak-url=$(KEYCLOAK_URL)\
-      --keycloak-realm=$(KEYCLOAK_REALM)\
-      --keycloak-client-id=$(KEYCLOAK_CLIENT_ID)\
-      --keycloak-client-secret=$(KEYCLOAK_CLIENT_SECRET)\
-      --keycloak-roles-client-id=$(KEYCLOAK_TARGET_CLIENT)\
-      --enable-webhooks=false
-      --mydrive-pvcs-size=MYDRIVE_PVCS_SIZE\
-      --mydrive-pvcs-storage-class-name=MYDRIVE_PVCS_STORAGE_CLASS\
-      --mydrive-pvcs-namespace=MYDRIVE_PVCS_NAMESPACE
-
-
-Arguments:
-  --target-label
-                The key=value pair label that needs to be in the resource to be reconciled. A single pair in the format key=value
-  --tenant-namespace-common-labels
-                Comma-separated key=value list defining common static labels to stamp on tenant namespaces
-  --keycloak-url
-                The URL of the keycloak server
-  --keycloak-realm
-                The realm where to login the keycloak acting account
-  --keycloak-client-id
-                The client ID for authentication with keycloak
-  --keycloak-client-secret
-                The client secret for authentication with keycloak
-  --keycloak-roles-client-id
-                The target client for keycloak users and roles
-  --enable-tenant
-                Enable the tenant controller
-  --enable-workspace
-                Enable the workspace controller
-  --enable-instance
-                Enable the instance controller
-  --enable-webhooks
-                Enable webhook endpoints in the operator
-  --enable-workspace-notifications
-                Send an email to tenants when they are added to or removed from a workspace
-  --mail-config-dir
-                The directory containing the SMTP configuration (smtp-config.yaml)
-  --mail-template-dir
-                The directory containing the email templates
-  --mydrive-pvcs-size
-                The dimension of the user's personal space
-  --mydrive-pvcs-storage-class-name
-                The name for the user's storage class
-  --mydrive-pvcs-namespace
-                The namespace where the PVCs are created
-  --mydrive-pvcs-namespace
-                The namespace where the PVCs are created
-```
-
-For local development (e.g. using [KinD](https://kind.sigs.k8s.io/)), the operator can be easily started using `make`, after having set the proper environment variables regarding the different configurations:
-
-```make
-make run-operator
-```
-
-### CRD definitions
-
-For a deeper definition go to
-
-- `Tenant` [GoLang code version](./api/v1alpha2/tenant_types.go)
-- `Tenant` [YAML version](./deploy/crds/crownlabs.polito.it_tenants.yaml)
-- `Workspace` [GoLang code version](./api/v1alpha1/workspace_types.go)
-- `Workspace` [YAML version](./deploy/crds/crownlabs.polito.it_workspaces.yaml)
-- `CrownJob` [GoLang code version](./api/v1alpha2/crownjob_types.go)
-- `CrownJob` [YAML version](./deploy/crds/crownlabs.polito.it_crownjobs.yaml)
-
-### Job API
-
-The job API lets a user run a batch job from one of their Instances ("Run job"): the job copies the environment of the Instance, runs once, and ends. It consists of optional fields in Workspace and Template, and of the namespaced `CrownJob` resource (`crownlabs.polito.it/v1alpha2`), one object per run. The controller that runs the jobs follows in a later change: for now, the API server only stores and validates these resources.
-
-A Workspace runs jobs only if it has `jobOptions`:
-- `priority`, from 0 to 10000 (default 100), the priority of all the jobs of the Workspace: when jobs of several Workspaces wait for the same shared resources, the job with the higher value is admitted first. The operator creates one Kueue `WorkloadPriorityClass` per Workspace, named `workspace-<name of the Workspace>`, with this value: it orders the jobs in the queues of Kueue, and does not change the priority of their pods.
-- `queueLimits`, required: the limits of the job queue, named like the requests and limits of a container:
-  - `limits`, required, with at least one resource: the most that all the jobs of the Workspace may use at the same time;
-  - `requests`: the resources reserved for the jobs of the Workspace; the operator checks that requests do not exceed limits;
-  - `jobLimits`: the most that one job may run (`maxRunTime`) and ask for (`resources`);
-  - `perUser`: the limits of each member.
-- `overrideWindows`: each window changes some limits during given hours of given days. Every field set in `overrides` (`limits`, `requests`, `jobLimits`, `perUser`) replaces the default of `queueLimits` as a whole, without merging the content, and the omitted fields keep the default. `limits` is required only in `queueLimits`, not in `overrides`.
-
-The days and times of a window are in UTC, so a window does not follow daylight saving time (e.g., 20:00 in Rome is 19:00 UTC in winter and 18:00 UTC in summer). A window covers `[start, end)` within one day: `start` is included, `end` is excluded, and `end` may be `"24:00"`. A window cannot cross midnight (UTC), so a night needs two windows (`"20:00"`-`"24:00"` and `"00:00"`-`"06:00"`); quote the times in YAML. Durations are a positive number of at most four digits followed by `m`, `h` or `d` (e.g., `30m`, `6h`, `2d`), the format read by `ParseDurationWithDays`; `never` is not allowed.
-
-```yaml
-apiVersion: crownlabs.polito.it/v1alpha1
-kind: Workspace
-metadata:
-  name: ml
-spec:
-  prettyName: Machine Learning
-  quota:
-    cpu: 16
-    memory: "32Gi"
-    instances: 4
-  jobOptions:
-    priority: 100
-    queueLimits:
-      limits:
-        cpu: "16"
-        memory: "64Gi"
-        nvidia.com/gpu: "2"
-      jobLimits:
-        maxRunTime: 6h
-        resources:
-          cpu: "8"
-          memory: "32Gi"
-          nvidia.com/gpu: "1"
-      perUser:
-        resources:
-          nvidia.com/gpu: "1"
-        maxActiveJobs: 2
-    overrideWindows:
-      - days: [Mon, Tue, Wed, Thu, Fri]
-        start: "19:00"
-        end: "24:00"
-        overrides:
-          limits:
-            cpu: "32"
-            memory: "128Gi"
-            nvidia.com/gpu: "4"
-```
-
-The operator will report the state of the job queue of a Workspace in `status.conditions`, as the condition of type `QueueReady`, also shown in the `Queue Ready` column of `kubectl get workspaces`: `True` if the job queue exists and its requests fit in the job capacity; `False`, with a reason and a message, if it could not be created or grown (e.g., the requests of all the queues would exceed the job capacity). In that case the Workspace itself is still created.
-
-`maxRunTime` and `resources` have one type, `JobLimits`: the `jobLimits` of a `queueLimits` in a Workspace, and inline in the `job` section of a Template, with the same validation in both. A `maxRunTime` is counted from the start of the pod of the job, so its set-up (mounting the disk, downloading the image) is included. In a Template they are the time limit and the resources of its jobs: the operator applies the smaller of its `maxRunTime` and that of the Workspace; a resource listed in `resources` (e.g., `cpu`, `memory`, `nvidia.com/gpu`) replaces the value of the Instance for the job, with requests equal to limits, the resources not listed keep the values of the Instance, and a quantity of 0 of an extended resource (e.g., `nvidia.com/gpu: 0`) means that the job does not ask for it, even if the Instance does.
-
-A Template enables "Run job" through a `job` section. The environment it names must be persistent and of type `Container` or `Standalone`. A job changes only the arguments of its container, never the entrypoint of the image: `args` and `editable` (default `false`) decide them.
-
-| `editable` | the args used | absent | a list, even empty |
-|---|---|---|---|
-| `false` | the `args` of the Template only | the args of the container | copied as they are |
-| `true` | the `args` of the CrownJob only | the args of the container | copied as they are |
-
-- **The args of the container** are the `startupArgs` of the environment, or else the CMD of the image.
-- **A list replaces them as it is.** An empty list sets no args, and Kubernetes then uses the CMD of the image.
-- **With `editable: true`, the operator never reads the `args` of the Template.** They are only the default that the dashboard shows and lets the user restore.
-- **A CrownJob may set `args`**, the empty list included, only if the `job` section of its Template is `editable`; the operator checks this.
-
-The image must be prepared to run its args in a job, and it can detect a job through the environment variable `CROWNLABS_JOB=true`.
-
-```yaml
-apiVersion: crownlabs.polito.it/v1alpha2
-kind: Template
-metadata:
-  name: pytorch-gpu
-  namespace: workspace-ml
-spec:
-  prettyName: PyTorch (GPU)
-  description: JupyterLab with PyTorch
-  workspace.crownlabs.polito.it/WorkspaceRef:
-    name: ml
-  environmentList:
-    - name: jupyter-env
-      environmentType: Standalone
-      image: harbor.crownlabs.polito.it/crownlabs-standalone/jupyterlab:1.0.0
-      persistent: true
-      resources:
-        cpu: 4
-        memory: 8G
-        disk: 20G
-        reservedCPUPercentage: 50
-  job:
-    environmentName: jupyter-env
-    args: ["python", "train.py"]
-    resources:
-      nvidia.com/gpu: 1
-    maxRunTime: 4h
-```
-
-A CrownJob is created in the namespace of its Instance, whose name is in `spec.instance`. `spec.prettyName` is an optional free text for the user. The dashboard names each CrownJob through `metadata.generateName: <name of the Instance>-`, so the API server appends a random suffix (e.g., `pytorch-gpu-x7k2p-4mz9q`); with kubectl, such an object needs `kubectl create`, since `kubectl apply` requires a name. `spec.args` are the args of the run:
-
-| `spec.args` | the args of the container of the job |
-|---|---|
-| absent | unchanged: the `startupArgs` of the environment, or else the CMD of the image |
-| `[]` | none, so Kubernetes uses the CMD of the image |
-| a list | that list, as it is |
-
-`spec.args` may be set, `[]` included, only if the `job` section of the Template is `editable`; the operator checks this. Like that of InstanceSnapshot, its `spec` is immutable: to change a run, delete it and create a new one. `spec.maxRunTime`, like the `maxRunTime` of a Template, is counted from the start of the pod of the job, so its set-up is included. The operator will report the progress of the run in `status` (`phase`, `reason`, `message`, `queuePosition`, `deadline` and `runFolder`); `deadline` is the start of the pod of the job plus its maximum run time.
-
-```yaml
-apiVersion: crownlabs.polito.it/v1alpha2
-kind: CrownJob
-metadata:
-  generateName: pytorch-gpu-x7k2p-
-  namespace: tenant-mario
-spec:
-  instance: pytorch-gpu-x7k2p
-  prettyName: Training, 3 epochs
-  maxRunTime: 1h
-```
+See the [Instance API type](api/v1alpha2/instance_types.go), [Tenant API type](api/v1alpha2/tenant_types.go), and [Workspace API type](api/v1alpha1/workspace_types.go).
 
 ## CrownLabs Image List Updater
 
