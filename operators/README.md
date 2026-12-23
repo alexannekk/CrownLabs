@@ -91,8 +91,6 @@ The main directories and files are organized as follows:
   └── operator/  # Deployment chart for the main CrownLabs Operator
   ```
 
-- `docs/`: supplements the component documentation with design and operational guidance. Use it to understand configuration choices and how platform behavior is implemented.
-
 - [`hack/`](hack/README.md): supports code generation and repository maintenance. Its templates are consumed by the generation targets defined in the root `Makefile`.
 
 - `pkg/`: contains the business logic used by the executables in `cmd/`. It is split into focused packages so controllers, resource construction, and shared services can be developed and tested independently.
