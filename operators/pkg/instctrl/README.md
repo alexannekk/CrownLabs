@@ -6,7 +6,7 @@ The Instance Operator reconciles CrownLabs `Instance` resources and manages the 
 
 The Instance Operator implements the backend logic necessary to spawn new environments starting from a predefined template. The operator relies on two Kubernetes Custom Resource Definitions (CRDs) which implement the basic APIs:
 
-- **Template** defines the size of the execution environment (e.g.; Virtual Machine), its base image and a description. This object is created by managers and read by users, while creating new instances.
+- **Template** defines the size of the execution environment (e.g.; Virtual Machine), its base image and a description.
 - **Instance** defines an instance of a certain template. The manipulation of those objects triggers the reconciliation logic in the operator, which creates/destroy associated resources (e.g.; Virtual Machines).
 
 ## Environment Flows Architecture
@@ -332,6 +332,88 @@ In both cases, for SharedVolumes, the Instance Operator creates a PVC (known as 
 But more specifically:
 - for Containers, the mirror PVCs are directly mounted on the `Pod` as `VolumeMount`.
 - for Virtual Machines, the mirror PVCs are attached to the `Pod`: then, to use them in the VM, cloud-init is used to add the mount point to the VM's `/etc/fstab` file and the machine tries to mount it using the virtio Filesystem.
+
+## Node selection
+
+Kubernetes chooses a physical node for each VM or container instance by default. Placement can be controlled by adding labels to physical nodes and configuring the Template's top-level `spec.nodeSelector`.
+
+### Label physical nodes
+
+For example, inspect the labels on a worker node:
+
+```yaml
+apiVersion: v1
+kind: Node
+metadata:
+  annotations:
+    projectcalico.org/IPv4Address: 192.168.24.25/26
+creationTimestamp: "2021-04-29T16:33:48Z"
+labels:
+  beta.kubernetes.io/arch: amd64
+  cpumanager: "false"
+  crownlabs.polito.it/gpu-available: "true"
+  crownlabs.polito.it/node-size: big
+  crownlabs.polito.it/node-name: worker-2
+```
+
+Here, `gpu-available` indicates whether a GPU is available, while `node-size` and `node-name` are labels with arbitrary values. 
+
+### Configure the Template
+
+For example, inspect the `vscode-rust` Template in the `workspace-sid` namespace. The relevant part of the output is:
+
+```yaml
+apiVersion: crownlabs.polito.it/v1alpha2
+kind: Template
+metadata:
+  name: vscode-rust
+  namespace: workspace-sid
+spec:
+  allowPublicExposure: false
+  cleanup:
+    deleteAfterCreation: 30d
+  nodeSelector: {}
+  environmentList:
+  - containerStartupOptions:
+      contentPath: /vscode/workspace
+      enforceWorkdir: false
+    disableControls: false
+    environmentType: Standalone
+    guiMode: Web
+    image: crownlabs/vscode-rust:v0.2.0
+    mode: Standard
+    mountMyDriveVolume: false
+    name: vscode-environment
+    persistent: true
+```
+
+An empty `nodeSelector` enables users to choose among any labels available on physical nodes. For example, an Instance can be placed using the `gpu-available`, `node-size`, or `node-name` labels shown above.
+
+If instances must run only on nodes with a particular characteristic, list the permitted labels in the Template instead:
+
+```yaml
+spec:
+  nodeSelector:
+    crownlabs.polito.it/gpu-available: "true"
+```
+
+The Template selector determines which labels are applied to the workload:
+
+| Template `spec.nodeSelector` | Instance placement |
+| --- | --- |
+| Not set | The Instance cannot select a target node. |
+| Empty (`{}`) | The Instance can select using labels present on physical nodes. |
+| Contains labels | The Instance can run only on nodes matching those labels. |
+
+```mermaid
+flowchart TD
+    A{"Template has<br/>node selector?"} -->|NO| B["Instance cannot select the<br/>target execution node"]
+    A -->|YES| C{"Is the node selector<br/>empty?"}
+    C -->|NO| D["Instance can be executed<br/>only on the nodes with the<br/>label specified in the<br/>template selector"]
+    C -->|YES| E["Instance can be executed<br/>based on any label present<br/>on the physical nodes"]
+```
+
+The [`NodeSelectorLabels` helper](../forge/containers.go#L472) implements this behavior for container and VM workloads.
 
 ## Instance Activity Tracking
 

@@ -175,13 +175,11 @@ It allows users to explore the workspaces they are enrolled in, spawn new enviro
 Privileged users can also create, update, and delete templates and tenant resources, managing the environments and permissions available across the workspace and tenant namespaces.
 Authentication is managed through an external OIDC identity provider integrated with Kubernetes, while the authorizations to access specific resources are granted leveraging the Kubernetes RBAC approach.
 
-## Installation and Run-time Configuration
+## Installation and Configuration
 
-For installation instructions, refer to the [CrownLabs deployment guide](./deploy/crownlabs/README.md).
+To install the complete CrownLabs platform, follow the [CrownLabs deployment guide](./deploy/crownlabs/README.md).
 
-Crownlabs has several components, mostly operators, which may need to be configured with appropriate labels and/or other information in order to achieve the intended behaviour.
-
-The [Operators/docs](operators/docs/) section of the documentation presents the possible configuration options for the most important components.
+CrownLabs consists of several components, mainly operators, that can be configured with labels and other settings. The [Operators documentation](operators/README.md) describes these components, their configuration options, and how to install them locally.
 
 ## Repository Structure
 
