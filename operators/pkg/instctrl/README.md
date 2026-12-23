@@ -120,53 +120,80 @@ class PersistentVM PersistentStyle
 
 Managed resources are associated with the Instance using [owner references](https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/) where applicable.
 
+## Reconciliation Status
+
+### Namespace selection
+
+The Instance controller reconciles an Instance only when its namespace matches the configured label selector:
+
+- The `--namespace-whitelist` flag defaults to `production=true` when running the operator directly.
+- The Helm chart configures `configurations.generic.whitelistLabels` (default: `crownlabs.polito.it/operator-selector=production`) and passes it to the operator.
+
+If the namespace does not match, reconciliation is skipped.
+
+### Instance phase and retries
+
+Each reconciliation follows this path:
+
+`Instance → reconcile each environment → update environment phases → calculate Instance status.phase`
+
+The controller derives each environment's phase from its Deployment, VM, or VMI status; VM image provisioning can appear as `Importing`, followed by `Starting`, `Running`, and eventually `Ready`. See [statusinspection.go](./statusinspection.go).
+
+An Instance can have environments in different phases, so its phase is a summary, not an average. The controller applies the following rules in priority order; a partially ready Instance can report `Running`, while failures take precedence over quota or readiness:
+
+| Priority | Instance `status.phase` | Condition |
+| --- | --- | --- |
+| 1 | `Failed` | At least one environment is `Failed` or `CreationLoopBackoff`. |
+| 2 | `ResourceQuotaExceeded` | At least one environment has this phase due to the reached resource quota limitations, and none is `Failed` or `CreationLoopBackoff`. |
+| 3 | `Ready` | Every environment is ready. |
+| 4 | `Running` | At least one environment is `Ready` or `Running`. |
+| 5 | `Starting` | At least one environment is `Starting` or `Importing`. |
+| 6 | `Stopping` | At least one environment is stopping. |
+| 7 | `Off` | The environment list is non-empty and every environment is off. |
+| — | `Unset` | The environment list is empty or none of the rules above matches. |
+
+Errors take two paths:
+
+- **Resource quota:** mark the affected environment `ResourceQuotaExceeded` and retry reconciliation after one minute. If another environment has failed, the aggregate Instance phase is still `Failed`.
+- **Other reconciliation errors:** except for Kubernetes conflicts, mark all environment phases `CreationLoopBackoff`; the aggregate phase becomes `Failed`.
+
 ## Exposition through Gateway API
 
-The Instance Operator exposes VM and container instances through Gateway API `HTTPRoute` resources:
+The Instance Operator exposes VM and container environments through Kubernetes Services and Gateway API `HTTPRoute` resources in the same namespace of the Instance. For the broader proxy architecture and routing configuration, see the [Gateway deployment documentation](../../../deploy/crownlabs/gateway.md).
 
-### Runtime Configuration Flags
-The Instance Operator behavior is configured through the following runtime command-line flags:
-* `--gateway-api-refs-values`: Specifies the target Gateway reference in `<gateway-namespace>/<gateway-name>` format (e.g., `crownlabs-production/crownlabs-main`). The parser requires exactly one slash and non-empty namespace and name; it trims surrounding whitespace. It does not check whether the referenced namespace or Gateway exists, it only validates the format.
+### Configuration and namespace attachment
 
-The Tenant Operator also adds configured common labels to tenant namespaces. The `crownlabs.polito.it/gw-access` label must match the Gateway listener's `allowedRoutes` namespace selector for the Instance Operator's `HTTPRoute` resources to attach. These labels are configured through [`tenantNamespaceCommonLabels`](../../deploy/operator/values.yaml).
+The `--gateway-api-refs-values` flag selects the target Gateway using the `<namespace>/<name>` format (for example, `crownlabs-production/crownlabs-main`). Its parser trims surrounding whitespace and requires exactly one slash with non-empty components; it validates the format but does not check whether the Gateway exists.
 
-### Exposition Enablement Mechanics
-To manage the exposure state of services dynamically without destroying or recreating the underlying workloads, CrownLabs uses toggle mechanisms:
-* **For WebSSH Bastion**: Controlled via the Helm chart parameter `webssh.expositionEnabled` (which acts as the `exposition enable` flag). Enabling or disabling it toggles the generation of the `HTTPRoute` resource, allowing or blocking external SSH access while the Bastion daemon pods remain running.
-* **For Instances (VMs/Containers)**: When `running` is `false`, the operator removes the environment's exposition objects (`HTTPRoute` and `Service`). The effect on the workload itself depends on the environment type and persistence setting; for example, a persistent VM is stopped, while a non-persistent VM is not deleted by this toggle.
+The Tenant Operator parses configured key-value pairs at startup and applies the resulting common labels during namespace reconciliation. For Instance `HTTPRoute` resources to attach, the `crownlabs.polito.it/gw-access` label must match the Gateway listener's `allowedRoutes` namespace selector. Configure the labels through [`tenantNamespaceCommonLabels`](../../deploy/operator/values.yaml).
 
-### GUI Exposure Helpers
-To abstract the HTTP route management, all internal GUI exposure path helper functions use the `Exposition` naming:
-* `ExpositionGUIPath`: returns the path of the route targeting the environment GUI vnc or Standalone.
-* `ExpositionGUICleanPath`: returns the clean path without regex.
-* `ExpositionGuiStatusURL`: composes the instance GUI status URL.
-* `ExpositionGuiStatusInstanceURL`: composes the root instance URL.
+### Service and Route lifecycle
 
-### Controller & Reconciler Logic
-`HTTPRoute` resources are created and reconciled as part of Instance reconciliation, but the Instance controller does not watch them due to the dynamic nature of Gateway API bindings. Nevertheless, its builder watches `Instance`, owns `Deployment`, `VirtualMachine`, `PersistentVolumeClaim`, and `Service` resources, and explicitly watches `VirtualMachineInstance` resources.
+For each running environment, the controller first ensures a headless Service (`clusterIP: "None"`) and then creates or updates the associated `HTTPRoute`. Each route has a single parent Gateway reference and one rule. The rule matches a path prefix (for example, `/instance/<instance-uid>/<env-name>`), forwards traffic to the environment Service, and sets request and backend-request timeouts that default to `3600s`. Depending on the environment, it also applies filters such as URL rewriting or native VNC request-header modification.
 
-### Route Acceptance Status (`expositionAccepted`)
-The Instance CRD includes the boolean status field `expositionAccepted` under each environment in `.status.environments[].expositionAccepted`.
-* **Accepted**: For HTTPRoute, the operator dynamically reads the Gateway's parent binding status to check if it has been accepted by the Gateway controller (using the `RouteConditionAccepted` native condition).
-* **Troubleshooting**: A status of `false` does not necessarily mean a platform failure. For example, in environments connecting via WebSSH Bastion where a public URL is absent, `false` is acceptable. However, if a public URL is present and `expositionAccepted` remains `false`, it indicates a listener mismatch, missing labels, or configuration issue that requires troubleshooting.
+After reconciling the route, the controller reads the Gateway's `Accepted` condition from its status and records the result in `.status.environments[].expositionAccepted`. An `expositionAccepted` value of `false` is expected when no public URL is configured, for example when an environment is accessed only through the WebSSH Bastion. If a public URL is expected, a persistent `false` may indicate a listener-selector or Gateway configuration mismatch.
 
-### Environment IP Resolution
-To maintain an accurate internal state, the Instance Operator dynamically resolves the actual IP address of the underlying Pod or Virtual Machine Instance (VMI).
-This IP is stored in the `Instance` status (`status.environments[].ip`).
-During reconciliation, the operator filters out Pods that are terminating (`DeletionTimestamp != nil`) or in a terminal phase (`Failed`/`Succeeded`).
-This guarantees that the IP exposed in the status always points to the active workload, which is crucial for routing SSH connections through the Bastion and for reliable activity tracking via Prometheus.
+When an Instance is stopped, it removes the Service first and then the `HTTPRoute`. This toggle controls exposure, not the eventual deletion of the workload. See the [exposition.go](exposition.go) source file for implementation details.
 
-### HTTPRoute Specification
+The Bastion has its own `webssh.expositionEnabled` toggle. It controls creation of the Bastion's `HTTPRoute` while its daemon Pods remain running.
 
-The operator forges each `HTTPRoute` with exactly one parent reference and one rule. The rule contains a path-prefix match, a backend reference to the environment's Service, request and backend-request timeouts (both default to `3600s`), and filters as required by the environment (for example, URL rewriting).
+> **Note**: The controller reconciles `HTTPRoute` resources during Instance reconciliation but does not watch them. It owns `Deployment`, `VirtualMachine`, `PersistentVolumeClaim`, and `Service` resources, and explicitly watches `VirtualMachineInstance` resources. For a route change, it does not implement a separate create-before-destroy handover between old and new routes.
 
 ### Headless Services
 
-Environment Services are created as headless Services (`clusterIP: "None"`). Their DNS records resolve to the selected environment Pod rather than a virtual ClusterIP. Existing Services keep their previous ClusterIP configuration: the controller only sets the Service spec on creation, and Kubernetes does not allow changing an allocated ClusterIP to `"None"` in place.
+Environment Services are headless, so DNS resolves to the selected environment Pod rather than a virtual ClusterIP. If the Pod IP changes, DNS follows the selected endpoint without requiring a Service configuration rewrite. The controller stores the resolved active Pod or VMI address in `.status.environments[].ip` and filters out Pods that are terminating or in a terminal phase.
 
-### Service and Route Reconciliation Order
+Existing Services retain their previous ClusterIP configuration: the controller only sets the Service spec at creation, and Kubernetes does not allow changing an allocated ClusterIP to `"None"` in place.
 
-For a running Instance, the controller ensures the environment Service before creating or updating its `HTTPRoute`, then reads the route's `Accepted` condition into `status.environments[].expositionAccepted`. When the Instance is stopped, it removes the Service and then the `HTTPRoute`. The controller does not implement a separate create-before-destroy handover between old and new routes.
+
+### GUI route helpers
+
+The `Exposition`-named helpers keep route paths and status URLs consistent:
+
+- `ExpositionGUIPath`: path to an environment's GUI VNC or Standalone route.
+- `ExpositionGUICleanPath`: clean route path without regex.
+- `ExpositionGuiStatusURL`: instance GUI status URL.
+- `ExpositionGuiStatusInstanceURL`: root instance URL.
 
 ## Instance Services Public Exposure
 
@@ -188,19 +215,13 @@ The Instance services public-exposure feature makes services running inside an I
 - `../utils/ip.go` — parsing IP pools (CIDRs, ranges, and single IPs) via `ParseIPPool`; the utility currently targets IPv4.
 - `../forge/loadbalancers.go` — LoadBalancer Service metadata, names, labels, and annotations.
 
-### API and configuration references
+### IP and port allocation
 
-- CRD schemas: [Instance](../../deploy/crds/crownlabs.polito.it_instances.yaml) (`spec.publicExposure` and `status.publicExposure`) and [Template](../../deploy/crds/crownlabs.polito.it_templates.yaml) (`spec.allowPublicExposure`).
-- [Helm values](../../deploy/instance-operator/values.yaml): `configurations.publicExposure`.
-- [Deployment template](../../deploy/instance-operator/templates/deployment.yaml): passes the `--public-exposure-loadbalancer-ips-key` annotation key.
+The IP pool is configured through Helm and passed to the operator as `PublicExposureOpts.IPPool`. Entries can be single IPs, ranges, or CIDRs; parsing is implemented in `../utils/ip.go`.
 
-### IP and port assignment
+Before allocation, the operator scans matching public-exposure LoadBalancer Services and records their annotated IPs and public ports in a `usedPortsByIP` map (`ip_manager.go::UpdateUsedPortsByIP`). It prioritizes IPs already in use to encourage reuse, then unused pool IPs; an Instance's current IP is preferred when it remains in the configured pool.
 
-1. **IP pool:** configured through Helm and passed to the operator as `PublicExposureOpts.IPPool`. Entries can be single IPs, ranges, or CIDRs; parsing is implemented in `../utils/ip.go`.
-2. **Existing allocations:** the operator scans matching public-exposure LoadBalancer Services and records their annotated IPs and public ports in a `usedPortsByIP` map (`ip_manager.go::UpdateUsedPortsByIP`).
-3. **IP preference:** used IPs are prioritized before unused ones to encourage reuse. An Instance's current IP is moved to the front when it remains in the configured pool.
-4. **Port assignment:** explicitly requested ports are considered before automatic ports. Automatic assignments select the first available port from `49152` through `65535`.
-5. **Service and status:** the selected IP is requested using the configured annotation key, while the actual IP reported by the LoadBalancer controller is used in Instance status.
+Explicit external ports are allocated before automatic ones. For `port: 0`, the allocator selects the first available port from `49152` through `65535`. The chosen IP is requested using the configured annotation key, while Instance status reports the actual IP provided by the LoadBalancer controller.
 
 ### Helm configuration
 
@@ -232,15 +253,13 @@ configurations:
 
 Common labels and annotations are enforced on every reconciliation, so changes are propagated to existing Services. A compatible LoadBalancer controller must be installed and configured to handle the selected annotation and IP pool.
 
-### Validation and operational notes
+### API constraints and runtime example
 
-- Kubernetes CRD validation enforces field constraints such as port ranges and supported protocols. `ValidatePublicExposureRequest` additionally rejects duplicate requested ports and duplicate target ports. Invalid requests set `status.publicExposure.phase` to `Error` with an explanatory message.
-- Explicit ports are allocated before automatic ones. When changing a request, a formerly automatic port can be reassigned to a new explicit request, and the automatic mapping may receive a different port.
-- An automatic public port is the first available port in the configured range, not a random selection.
+Kubernetes CRD validation enforces field constraints such as port ranges and supported protocols. `ValidatePublicExposureRequest` additionally rejects duplicate requested ports and duplicate target ports. Invalid requests set `status.publicExposure.phase` to `Error` with an explanatory message. When changing a request, a formerly automatic port can be reassigned to a new explicit request, and the automatic mapping may receive a different port.
 
-### Runtime example
+The [Instance CRD](../../deploy/crds/crownlabs.polito.it_instances.yaml) defines `spec.publicExposure` and `status.publicExposure`; `spec.allowPublicExposure` is defined by the [Template CRD](../../deploy/crds/crownlabs.polito.it_templates.yaml). Public-exposure Helm settings are in [`values.yaml`](../../deploy/instance-operator/values.yaml), and the [deployment template](../../deploy/instance-operator/templates/deployment.yaml) passes the `--public-exposure-loadbalancer-ips-key` annotation key.
 
-Example request conforming to the [Instance CRD](../../deploy/crds/crownlabs.polito.it_instances.yaml):
+Example request:
 
 ```yaml
 apiVersion: crownlabs.polito.it/v1alpha2
@@ -280,8 +299,6 @@ status:
         protocol: TCP
         targetPort: 22
 ```
-
-The operator creates or updates the corresponding `LoadBalancer` Service and `NetworkPolicy`. The status phase is `Provisioning` while waiting for an IP, `Ready` once an IP is reported, and `Error` if reconciliation fails.
 
 ## Persistent Environments
 
