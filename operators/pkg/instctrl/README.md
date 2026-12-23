@@ -9,7 +9,7 @@ The Instance Operator implements the backend logic necessary to spawn new enviro
 - **Template** defines the size of the execution environment (e.g.; Virtual Machine), its base image and a description. This object is created by managers and read by users, while creating new instances.
 - **Instance** defines an instance of a certain template. The manipulation of those objects triggers the reconciliation logic in the operator, which creates/destroy associated resources (e.g.; Virtual Machines).
 
-## Environment Architecture
+## Environment Flows Architecture
 
 The following diagrams show the *container-based* and *VM-based* environment flows separately. In both, the Instance references a Template and the Instance Controller reconciles the Instance and its environment. 
 
@@ -120,13 +120,15 @@ class PersistentVM PersistentStyle
 
 Managed resources are associated with the Instance using [owner references](https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/) where applicable.
 
-## Environment Exposure
+## Exposition through Gateway API
 
 The Instance Operator exposes VM and container instances through Gateway API `HTTPRoute` resources:
 
 ### Runtime Configuration Flags
 The Instance Operator behavior is configured through the following runtime command-line flags:
 * `--gateway-api-refs-values`: Specifies the target Gateway reference in `<gateway-namespace>/<gateway-name>` format (e.g., `crownlabs-production/crownlabs-main`). The parser requires exactly one slash and non-empty namespace and name; it trims surrounding whitespace. It does not check whether the referenced namespace or Gateway exists, it only validates the format.
+
+The Tenant Operator also adds configured common labels to tenant namespaces. The `crownlabs.polito.it/gw-access` label must match the Gateway listener's `allowedRoutes` namespace selector for the Instance Operator's `HTTPRoute` resources to attach. These labels are configured through [`tenantNamespaceCommonLabels`](../../deploy/operator/values.yaml).
 
 ### Exposition Enablement Mechanics
 To manage the exposure state of services dynamically without destroying or recreating the underlying workloads, CrownLabs uses toggle mechanisms:
@@ -154,6 +156,132 @@ This IP is stored in the `Instance` status (`status.environments[].ip`).
 During reconciliation, the operator filters out Pods that are terminating (`DeletionTimestamp != nil`) or in a terminal phase (`Failed`/`Succeeded`).
 This guarantees that the IP exposed in the status always points to the active workload, which is crucial for routing SSH connections through the Bastion and for reliable activity tracking via Prometheus.
 
+### HTTPRoute Specification
+
+The operator forges each `HTTPRoute` with exactly one parent reference and one rule. The rule contains a path-prefix match, a backend reference to the environment's Service, request and backend-request timeouts (both default to `3600s`), and filters as required by the environment (for example, URL rewriting).
+
+### Headless Services
+
+Environment Services are created as headless Services (`clusterIP: "None"`). Their DNS records resolve to the selected environment Pod rather than a virtual ClusterIP. Existing Services keep their previous ClusterIP configuration: the controller only sets the Service spec on creation, and Kubernetes does not allow changing an allocated ClusterIP to `"None"` in place.
+
+### Service and Route Reconciliation Order
+
+For a running Instance, the controller ensures the environment Service before creating or updating its `HTTPRoute`, then reads the route's `Accepted` condition into `status.environments[].expositionAccepted`. When the Instance is stopped, it removes the Service and then the `HTTPRoute`. The controller does not implement a separate create-before-destroy handover between old and new routes.
+
+## Instance Services Public Exposure
+
+The Instance services public-exposure feature makes services running inside an Instance (for example, a web server in a VM) reachable from outside the cluster. It creates a Kubernetes `Service` of type `LoadBalancer`, mapping a public port to each requested target port. A LoadBalancer controller, such as Cilium LB-IPAM or MetalLB, assigns and advertises the IP.
+
+### Reconcile flow
+
+- A user updates the Instance CR (for example using `kubectl apply -f instance-spec.yaml`) or submits the request through the frontend.
+- The feature is enforced only if the referenced Template has `spec.allowPublicExposure: true`, the Instance is running, and the Template has exactly one environment. Otherwise, the exposure Service and status are removed.
+- For an eligible Instance with a non-empty `spec.publicExposure.ports`, the controller creates or updates a `LoadBalancer` Service and assigns an IP from the configured pool. Explicit external ports are honored; a `port: 0` request is assigned the first available port starting at `49152`.
+- The operator updates `status.publicExposure` and creates the corresponding `NetworkPolicy`. Status is set to `Provisioning` while waiting for the LoadBalancer IP, then to `Ready` when an IP is reported.
+- The controller watches owned Services and reconciles the Instance when the LoadBalancer controller updates the Service status.
+
+### Implementation reference
+
+- `publicexposure.go` — entry point (`EnforcePublicExposure`) and Service creation, update, deletion, and status handling.
+- `ip_manager.go` — IP/port allocation (`BuildPrioritizedIPPool`, `FindBestIPAndAssignPorts`, `UpdateUsedPortsByIP`, `tryAssignPorts`, `splitPorts`).
+- `networkpolicy.go` — creation and removal of the `NetworkPolicy` for an active public exposure.
+- `../utils/ip.go` — parsing IP pools (CIDRs, ranges, and single IPs) via `ParseIPPool`; the utility currently targets IPv4.
+- `../forge/loadbalancers.go` — LoadBalancer Service metadata, names, labels, and annotations.
+
+### API and configuration references
+
+- CRD schemas: [Instance](../../deploy/crds/crownlabs.polito.it_instances.yaml) (`spec.publicExposure` and `status.publicExposure`) and [Template](../../deploy/crds/crownlabs.polito.it_templates.yaml) (`spec.allowPublicExposure`).
+- [Helm values](../../deploy/instance-operator/values.yaml): `configurations.publicExposure`.
+- [Deployment template](../../deploy/instance-operator/templates/deployment.yaml): passes the `--public-exposure-loadbalancer-ips-key` annotation key.
+
+### IP and port assignment
+
+1. **IP pool:** configured through Helm and passed to the operator as `PublicExposureOpts.IPPool`. Entries can be single IPs, ranges, or CIDRs; parsing is implemented in `../utils/ip.go`.
+2. **Existing allocations:** the operator scans matching public-exposure LoadBalancer Services and records their annotated IPs and public ports in a `usedPortsByIP` map (`ip_manager.go::UpdateUsedPortsByIP`).
+3. **IP preference:** used IPs are prioritized before unused ones to encourage reuse. An Instance's current IP is moved to the front when it remains in the configured pool.
+4. **Port assignment:** explicitly requested ports are considered before automatic ports. Automatic assignments select the first available port from `49152` through `65535`.
+5. **Service and status:** the selected IP is requested using the configured annotation key, while the actual IP reported by the LoadBalancer controller is used in Instance status.
+
+### Helm configuration
+
+The current defaults target Cilium LB-IPAM:
+
+```yaml
+configurations:
+  publicExposure:
+    ipPool:
+      - "130.192.77.93-130.192.77.95"
+    commonAnnotations: "lbipam.cilium.io/sharing-key=crownlabs-pe,lbipam.cilium.io/sharing-cross-namespace=*"
+    commonLabels: "lb-ipam.cilium.io/pool=public"
+    loadBalancerIPsKey: "lbipam.cilium.io/ips"
+```
+
+With Cilium LB-IPAM, a sharing key is scoped to one namespace. Cross-namespace sharing must be enabled on all Services sharing an IP; the current comma-separated configuration supports `*` for this setting. Do not include addresses of LoadBalancer Services that cannot be shared (such as the SSH bastion) in the pool. The operator only accounts for its own public-exposure Services when checking IP and port allocations, so pin the bastion to an address outside the pool (for example, `lbipam.cilium.io/ips: "130.192.77.92"` in `bastion.serviceAnnotations`).
+
+For MetalLB (for example, on a local kind cluster), configure:
+
+```yaml
+configurations:
+  publicExposure:
+    ipPool:
+      - "172.18.0.240-172.18.0.249"
+      - "172.18.0.250/30"
+    commonAnnotations: "metallb.universe.tf/allow-shared-ip=pe"
+    loadBalancerIPsKey: "metallb.universe.tf/loadBalancerIPs"
+```
+
+Common labels and annotations are enforced on every reconciliation, so changes are propagated to existing Services. A compatible LoadBalancer controller must be installed and configured to handle the selected annotation and IP pool.
+
+### Validation and operational notes
+
+- Kubernetes CRD validation enforces field constraints such as port ranges and supported protocols. `ValidatePublicExposureRequest` additionally rejects duplicate requested ports and duplicate target ports. Invalid requests set `status.publicExposure.phase` to `Error` with an explanatory message.
+- Explicit ports are allocated before automatic ones. When changing a request, a formerly automatic port can be reassigned to a new explicit request, and the automatic mapping may receive a different port.
+- An automatic public port is the first available port in the configured range, not a random selection.
+
+### Runtime example
+
+Example request conforming to the [Instance CRD](../../deploy/crds/crownlabs.polito.it_instances.yaml):
+
+```yaml
+apiVersion: crownlabs.polito.it/v1alpha2
+kind: Instance
+metadata:
+  name: example-instance
+spec:
+  ...
+  publicExposure:
+    ports:
+      - name: web
+        protocol: TCP
+        targetPort: 80
+        port: 0        # Assign an external port automatically
+      - name: ssh
+        protocol: TCP
+        targetPort: 22
+        port: 2222     # Request this external port
+```
+
+Example status after successful reconciliation (the automatically assigned port and IP depend on availability):
+
+```yaml
+status:
+  ...
+  publicExposure:
+    externalIP: 172.18.0.241
+    phase: Ready
+    message: "Public exposure completed successfully."
+    ports:
+      - name: web
+        port: 49152
+        protocol: TCP
+        targetPort: 80
+      - name: ssh
+        port: 2222
+        protocol: TCP
+        targetPort: 22
+```
+
+The operator creates or updates the corresponding `LoadBalancer` Service and `NetworkPolicy`. The status phase is `Provisioning` while waiting for an IP, `Ready` once an IP is reported, and `Error` if reconciliation fails.
 
 ## Persistent Environments
 
