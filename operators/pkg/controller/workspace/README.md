@@ -17,9 +17,44 @@ The controller creates or updates the resources associated with a Workspace:
 - RoleBindings that let Workspace users view available Templates and managers edit them.
 - Keycloak roles that let Tenants subscribe to the Workspace.
 
+```mermaid
+flowchart LR
+
+Keycloak["Keycloak"]
+WorkspaceController["Workspace Controller"]:::ControllerStyle
+WorkspaceCR["`Workspace CR
+    _workspace: abc_`"]:::CustomResourceStyle
+subgraph WorkspaceNS["`Workspace Namespace: _workspace-abc_`"]
+    subgraph TemplateFoo["`Template: _foo_`"]
+        EnvContainer["`Environment 1
+            _(container-based)_`"]:::EnvironmentStyle
+        EnvVM["`Environment 2
+            _(vm-based)_`"]:::EnvironmentStyle
+    end
+
+    TemplateOther["`Another Template
+        _(does nothing if not referenced in an instance)_`"]
+end
+
+WorkspaceController -- reconciles --> WorkspaceCR
+WorkspaceCR --> WorkspaceNS
+WorkspaceController -- creates roles --> Keycloak
+
+classDef ControllerStyle stroke:#FF8000,rx:12,ry:12,fill:none
+classDef TemplateStyle stroke:#0A6522,rx:12,ry:12,fill:none
+classDef CustomResourceStyle stroke:#FF0000,rx:12,ry:12,fill:none
+classDef EnvironmentStyle stroke:#A865B5,rx:12,ry:12,fill:none
+classDef WorkspaceNSStyle stroke:#0A6522,rx:12,ry:12,fill:none,stroke-dasharray:8
+
+class WorkspaceNS WorkspaceNSStyle
+class TemplateFoo,TemplateOther TemplateStyle
+```
+
 It also manages Workspace auto-enrollment and subscription status. When a Workspace is deleted, the controller removes it from subscribed Tenants, deletes its Keycloak roles and managed subresources, then removes its finalizer.
 
 The controller's `TargetLabel` determines which Workspaces it manages. The main operator's runtime flags and local-run instructions are documented in the [Tenant Controller documentation](../tenant/README.md#main-operator-runtime).
+
+The Workspace Controller does not manage the lifecycle of Templates themselves, because Templates are intended to be reusable across multiple Workspaces, and their management is decoupled from the Workspace lifecycle. 
 
 ## Workspace resource quotas
 
